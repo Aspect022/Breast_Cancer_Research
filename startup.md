@@ -13,6 +13,16 @@ echo "YOUR_WANDB_API_KEY" > .wandb_key        # gitignored; or: export WANDB_API
 ## 1. The command
 
 ```bash
+git clone https://github.com/Aspect022/Breast_Cancer_Research.git && cd Breast_Cancer_Research && bash start.sh
+```
+
+It asks for the W&B passphrase once (decrypts `.wandb_key.enc`), then runs everything
+detached. Afterwards: `bash status.sh` to check progress, `bash start.sh` again to resume.
+Modes: `bash start.sh smoke` (1-epoch check first), `bash start.sh full` (full zoo everywhere).
+
+Equivalent manual form:
+
+```bash
 mkdir -p logs && nohup bash run_server_auto_pipeline.sh > logs/nohup.out 2>&1 &
 ```
 
