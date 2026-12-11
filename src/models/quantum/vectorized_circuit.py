@@ -112,6 +112,7 @@ class VectorizedQuantumGates:
     @staticmethod
     def apply_ry(state: torch.Tensor, angle: torch.Tensor, qubit: int) -> torch.Tensor:
         """Apply RY gate to specified qubit."""
+        angle = angle.float()
         cos_half = torch.cos(angle / 2)
         sin_half = torch.sin(angle / 2)
         gate = torch.stack([
@@ -123,8 +124,9 @@ class VectorizedQuantumGates:
     @staticmethod
     def apply_rx(state: torch.Tensor, angle: torch.Tensor, qubit: int) -> torch.Tensor:
         """Apply RX gate to specified qubit."""
+        angle = angle.float()
         cos_half = torch.cos(angle / 2).to(torch.complex64)
-        sin_half = -1j * torch.sin(angle / 2)
+        sin_half = (-1j * torch.sin(angle / 2).to(torch.complex64))
         gate = torch.stack([
             torch.stack([cos_half, sin_half], dim=-1),
             torch.stack([sin_half, cos_half], dim=-1)
@@ -134,6 +136,7 @@ class VectorizedQuantumGates:
     @staticmethod
     def apply_rz(state: torch.Tensor, angle: torch.Tensor, qubit: int) -> torch.Tensor:
         """Apply RZ gate to specified qubit."""
+        angle = angle.float().to(torch.complex64)
         phase_pos = torch.exp(-1j * angle / 2)
         phase_neg = torch.exp(1j * angle / 2)
         zeros = torch.zeros_like(angle, dtype=torch.complex64)
@@ -143,6 +146,27 @@ class VectorizedQuantumGates:
         ], dim=-2).to(state.device)
         return VectorizedQuantumGates._apply_single_qubit_gate(state, gate, qubit)
     
+    @staticmethod
+    def apply_u3(state: torch.Tensor, theta: torch.Tensor, phi: torch.Tensor,
+                 lam: torch.Tensor, qubit: int) -> torch.Tensor:
+        """Apply U3(theta, phi, lambda) = RZ(phi) RY(theta) RZ(lambda) (up to global phase).
+
+        U3 = [[cos(t/2),            -e^{i*lam} sin(t/2)],
+              [e^{i*phi} sin(t/2),   e^{i*(phi+lam)} cos(t/2)]]
+        """
+        theta = theta.float()
+        phi = phi.float()
+        lam = lam.float()
+        c = torch.cos(theta / 2).to(torch.complex64)
+        s = torch.sin(theta / 2).to(torch.complex64)
+        e_phi = torch.exp(1j * phi.to(torch.complex64))
+        e_lam = torch.exp(1j * lam.to(torch.complex64))
+        gate = torch.stack([
+            torch.stack([c, -e_lam * s], dim=-1),
+            torch.stack([e_phi * s, e_phi * e_lam * c], dim=-1),
+        ], dim=-2).to(state.device)
+        return VectorizedQuantumGates._apply_single_qubit_gate(state, gate, qubit)
+
     @staticmethod
     def apply_cnot(state: torch.Tensor, control: int, target: int) -> torch.Tensor:
         """Apply CNOT gate (controlled-X)."""
@@ -242,9 +266,9 @@ class VectorizedQuantumCircuit(nn.Module):
         for layer in range(self.n_layers):
             for axis_idx, axis in enumerate(self.rotation_axes):
                 param_name = f'theta_{layer}_{axis}'
-                self.params[param_name] = nn.Parameter(
-                    torch.randn(self.n_qubits) * 0.1
-                )
+                # U3 needs (theta, phi, lambda) per qubit; single-axis gates need one angle.
+                shape = (self.n_qubits, 3) if axis == 'u3' else (self.n_qubits,)
+                self.params[param_name] = nn.Parameter(torch.randn(*shape) * 0.1)
     
     def _initialize_state(self, batch_size: int, device: torch.device) -> torch.Tensor:
         """Initialize |0⟩^⊗n state for batch."""
@@ -281,6 +305,18 @@ class VectorizedQuantumCircuit(nn.Module):
                     state = self.gates.apply_rx(state, angles[qubit:qubit+1].expand(state.shape[0]), qubit)
                 elif axis == 'z':
                     state = self.gates.apply_rz(state, angles[qubit:qubit+1].expand(state.shape[0]), qubit)
+                elif axis == 'u3':
+                    # BUGFIX: U3 was previously silently skipped (no rotation applied).
+                    b = state.shape[0]
+                    state = self.gates.apply_u3(
+                        state,
+                        angles[qubit, 0].expand(b),
+                        angles[qubit, 1].expand(b),
+                        angles[qubit, 2].expand(b),
+                        qubit,
+                    )
+                else:
+                    raise ValueError(f"Unsupported rotation axis: {axis}")
         
         # Apply entanglement
         if self.entanglement == 'cyclic':
@@ -357,20 +393,25 @@ class VectorizedQuantumCircuit(nn.Module):
         """
         batch_size = x.shape[0]
         device = x.device
-        
-        # Initialize |0⟩^⊗n state
-        state = self._initialize_state(batch_size, device)
-        
-        # Angle encoding
-        state = self._apply_angle_encoding(state, x)
-        
-        # Variational layers
-        for layer in range(self.n_layers):
-            state = self._apply_variational_layer(state, layer)
-        
-        # Measure Pauli-Z on all qubits
-        measurements = self._measure_pauli_z(state)
-        
+
+        # Quantum simulation always runs in float32/complex64, even inside an
+        # AMP autocast region (half-precision complex math is unsupported/unstable).
+        with torch.autocast(device_type=device.type, enabled=False):
+            x = x.float()
+
+            # Initialize |0⟩^⊗n state
+            state = self._initialize_state(batch_size, device)
+
+            # Angle encoding
+            state = self._apply_angle_encoding(state, x)
+
+            # Variational layers
+            for layer in range(self.n_layers):
+                state = self._apply_variational_layer(state, layer)
+
+            # Measure Pauli-Z on all qubits
+            measurements = self._measure_pauli_z(state)
+
         return measurements
 
 

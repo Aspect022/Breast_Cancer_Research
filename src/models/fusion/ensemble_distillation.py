@@ -188,6 +188,12 @@ class EnsembleDistillation(nn.Module):
             ),
         }
         
+        # BUGFIX: config.yaml names teachers by their run_pipeline model keys
+        # ('hybrid_vit', 'efficientnet'), which were not in this factory, so
+        # ensemble_distillation crashed at construction time.
+        teacher_factory['hybrid_vit'] = teacher_factory['cnn_vit_hybrid']
+        teacher_factory['efficientnet'] = teacher_factory['efficientnet_b3']
+
         if teacher_name not in teacher_factory:
             raise ValueError(f"Unknown teacher: {teacher_name}. "
                            f"Choose from: {list(teacher_factory.keys())}")

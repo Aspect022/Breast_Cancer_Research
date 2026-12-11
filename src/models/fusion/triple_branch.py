@@ -47,43 +47,43 @@ from .gating import entropy_regularization
 class CrossAttention(nn.Module):
     """
     Cross-Attention module for feature enhancement.
-    
+
     Query attends to Key/Value from another branch.
-    
+
     Args:
         dim: Feature dimension.
         num_heads: Number of attention heads.
         dropout: Attention dropout rate.
     """
-    
+
     def __init__(self, dim: int, num_heads: int = 8, dropout: float = 0.1):
         super().__init__()
         self.dim = dim
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
-        
+
         self.q_proj = nn.Linear(dim, dim)
         self.k_proj = nn.Linear(dim, dim)
         self.v_proj = nn.Linear(dim, dim)
         self.out_proj = nn.Linear(dim, dim)
-        
+
         self.dropout = nn.Dropout(dropout)
         self.layer_norm = nn.LayerNorm(dim)
-        
+
         self._init_weights()
-    
+
     def _init_weights(self):
         """Initialize weights with Xavier."""
         nn.init.xavier_uniform_(self.q_proj.weight)
         nn.init.xavier_uniform_(self.k_proj.weight)
         nn.init.xavier_uniform_(self.v_proj.weight)
         nn.init.xavier_uniform_(self.out_proj.weight)
-        
+
         nn.init.zeros_(self.q_proj.bias)
         nn.init.zeros_(self.k_proj.bias)
         nn.init.zeros_(self.v_proj.bias)
         nn.init.zeros_(self.out_proj.bias)
-    
+
     def forward(
         self,
         query: torch.Tensor,
@@ -155,68 +155,68 @@ class CrossAttention(nn.Module):
 class SelfAttention(nn.Module):
     """
     Self-Attention module for feature refinement.
-    
+
     Args:
         dim: Feature dimension.
         num_heads: Number of attention heads.
         dropout: Dropout rate.
     """
-    
+
     def __init__(self, dim: int, num_heads: int = 8, dropout: float = 0.1):
         super().__init__()
         self.dim = dim
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
-        
+
         self.qkv_proj = nn.Linear(dim, dim * 3)
         self.out_proj = nn.Linear(dim, dim)
-        
+
         self.dropout = nn.Dropout(dropout)
         self.layer_norm = nn.LayerNorm(dim)
-        
+
         self._init_weights()
-    
+
     def _init_weights(self):
         """Initialize weights."""
         nn.init.xavier_uniform_(self.qkv_proj.weight)
         nn.init.xavier_uniform_(self.out_proj.weight)
         nn.init.zeros_(self.qkv_proj.bias)
         nn.init.zeros_(self.out_proj.bias)
-    
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
         Forward pass for self-attention.
-        
+
         Args:
             x: Input features (B, dim).
-            
+
         Returns:
             Refined features (B, dim).
         """
         batch_size = x.shape[0]
-        
+
         # Project to Q, K, V
         qkv = self.qkv_proj(x).view(batch_size, 1, 3, self.num_heads, self.head_dim)
         q, k, v = qkv.unbind(dim=2)
         q = q.transpose(1, 2)  # (B, H, 1, D)
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
-        
+
         # Compute attention
         attn_scores = torch.matmul(q, k.transpose(-2, -1)) / (self.head_dim ** 0.5)
         attn_weights = F.softmax(attn_scores, dim=-1)
         attn_weights = self.dropout(attn_weights)
-        
+
         # Apply attention
         attn_out = torch.matmul(attn_weights, v)
         attn_out = attn_out.transpose(1, 2).contiguous().view(batch_size, self.dim)
-        
+
         # Output projection
         out = self.out_proj(attn_out)
-        
+
         # Residual + layer norm
         out = self.layer_norm(x + out)
-        
+
         return out
 
 
@@ -277,13 +277,78 @@ class FeatureMapQuantumEmbedding(nn.Module):
         return self.output_norm(expanded)
 
 
+class QuantumStem(nn.Module):
+    """
+    Pre-split quantum stem (quanvolution-style) shared by all three branches.
+
+    Placement 1 / "quantum before the split": the input image is processed by a
+    patch-wise variational quantum circuit BEFORE it is fed to Swin, ConvNeXt
+    and EfficientNet, so every branch sees the same quantum-modulated image.
+
+    Flow:
+        image (B,3,H,W)
+          -> Conv2d(k=s=patch) + GroupNorm : one angle vector of n_qubits per patch
+          -> tanh * pi                     : bounded angle encoding
+          -> VectorizedQuantumCircuit on every patch (batched on GPU, fp32)
+          -> <Z> maps (B,n_qubits,H/p,W/p) -> bilinear upsample to (H,W)
+          -> 1x1 conv back to 3 channels (ZERO-initialised)
+          -> residual: x + delta
+
+    The zero-initialised decoder makes the stem an exact identity at step 0,
+    so the ImageNet-pretrained backbones start from their usual input
+    distribution and the quantum modulation is learned gradually
+    (same idea as ControlNet "zero convolutions").
+
+    Reference: Henderson et al., "Quanvolutional Neural Networks", 2019.
+    """
+
+    def __init__(
+        self,
+        in_channels: int = 3,
+        n_qubits: int = 8,
+        n_layers: int = 2,
+        rotation_config: str = 'ry_rz',
+        entanglement: str = 'cyclic',
+        patch_size: int = 16,
+    ):
+        super().__init__()
+        from ..quantum.vectorized_circuit import VectorizedQuantumCircuit
+
+        self.n_qubits = n_qubits
+        self.patch_size = patch_size
+        self.patch_encoder = nn.Conv2d(in_channels, n_qubits, kernel_size=patch_size, stride=patch_size)
+        self.encoder_norm = nn.GroupNorm(1, n_qubits)
+        self.quantum = VectorizedQuantumCircuit(
+            n_qubits=n_qubits,
+            n_layers=n_layers,
+            rotation_config=rotation_config,
+            entanglement=entanglement,
+        )
+        self.decoder = nn.Conv2d(n_qubits, in_channels, kernel_size=1)
+        nn.init.zeros_(self.decoder.weight)
+        nn.init.zeros_(self.decoder.bias)
+
+    def quantum_maps(self, x: torch.Tensor) -> torch.Tensor:
+        """Return per-patch <Z> expectation maps (B, n_qubits, H/p, W/p)."""
+        angles = torch.tanh(self.encoder_norm(self.patch_encoder(x))) * math.pi
+        b, q, h, w = angles.shape
+        flat = angles.permute(0, 2, 3, 1).reshape(b * h * w, q)
+        expz = self.quantum(flat)  # float32
+        return expz.reshape(b, h, w, q).permute(0, 3, 1, 2).contiguous()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        qmap = self.quantum_maps(x)
+        qmap = F.interpolate(qmap, size=x.shape[-2:], mode='bilinear', align_corners=False)
+        return x + self.decoder(qmap.to(x.dtype))
+
+
 class TripleBranchCrossAttention(nn.Module):
     """
     Triple-Branch Cross-Attention Fusion (TBCA-Fusion).
-    
+
     Combines three complementary backbones with bidirectional
     cross-attention and learnable weighted fusion.
-    
+
     Args:
         num_classes: Number of output classes (default: 2).
         swin_variant: Swin variant - 'tiny', 'small', 'v2_small'.
@@ -295,7 +360,7 @@ class TripleBranchCrossAttention(nn.Module):
         entropy_weight: Entropy regularization weight for branch weights.
         freeze_backbones: Freeze all backbone weights.
     """
-    
+
     def __init__(
         self,
         num_classes: int = 2,
@@ -317,9 +382,17 @@ class TripleBranchCrossAttention(nn.Module):
         vit_d_model: int = 256,
         vit_num_heads: int = 4,
         vit_num_layers: int = 2,
+        use_quantum_stem: bool = False,  # Placement 1 (pre-split)
+        quantum_stem_n_qubits: int = 8,
+        quantum_stem_n_layers: int = 2,
+        quantum_stem_rotation_config: str = 'ry_rz',
+        quantum_stem_entanglement: str = 'cyclic',
+        quantum_stem_patch_size: int = 16,
+        quantum_bottleneck_branches: Optional[List[str]] = None,
+        pretrained: bool = True,
     ):
         super().__init__()
-        
+
         self.num_classes = num_classes
         self.swin_variant = swin_variant
         self.convnext_variant = convnext_variant
@@ -327,48 +400,61 @@ class TripleBranchCrossAttention(nn.Module):
         self.entropy_weight = entropy_weight
         self.fusion_dim = fusion_dim
         self.quantum_feature_map_mode = quantum_feature_map_mode
-        
+
         # ── Branch 1: Swin Transformer (Global Context) ─────────────
         from ..transformer import get_swin_tiny, get_swin_small, get_swin_v2_small
-        
+
         swin_factory = {
             'tiny': get_swin_tiny,
             'small': get_swin_small,
             'v2_small': get_swin_v2_small,
         }
-        
+
+        # ── Placement 1: Quantum stem BEFORE the triple split ──────
+        self.use_quantum_stem = use_quantum_stem
+        self.quantum_stem = (
+            QuantumStem(
+                n_qubits=quantum_stem_n_qubits,
+                n_layers=quantum_stem_n_layers,
+                rotation_config=quantum_stem_rotation_config,
+                entanglement=quantum_stem_entanglement,
+                patch_size=quantum_stem_patch_size,
+            )
+            if use_quantum_stem else nn.Identity()
+        )
+
         self.swin_branch = swin_factory[swin_variant](
             num_classes=num_classes,
-            pretrained=True,
+            pretrained=pretrained,
             dropout=dropout,
             freeze_backbone=freeze_backbones,
         )
-        
+
         # Remove classifier
         if hasattr(self.swin_branch, 'classifier'):
             self.swin_branch.classifier = nn.Identity()
-        
+
         swin_dim = self.swin_branch.backbone.num_features
-        
+
         # ── Branch 2: ConvNeXt (Local Texture) ──────────────────────
         from ..transformer import get_convnext_tiny, get_convnext_small, get_convnext_base
-        
+
         convnext_factory = {
             'tiny': get_convnext_tiny,
             'small': get_convnext_small,
             'base': get_convnext_base,
         }
-        
+
         self.convnext_branch = convnext_factory[convnext_variant](
             num_classes=num_classes,
-            pretrained=True,
+            pretrained=pretrained,
             dropout=dropout,
             freeze_backbone=freeze_backbones,
         )
-        
+
         if hasattr(self.convnext_branch, 'classifier'):
             self.convnext_branch.classifier = nn.Identity()
-        
+
         convnext_dim = self.convnext_branch.backbone.num_features
 
         # ── Branch 3: EfficientNet (Multi-scale Features) ───────────
@@ -426,26 +512,26 @@ class TripleBranchCrossAttention(nn.Module):
                     entanglement=quantum_entanglement,
                     dropout=dropout,
                 )
-        
+
         # ── Feature Projection (match dimensions) ───────────────────
         self.swin_proj = nn.Linear(swin_dim, fusion_dim)
         self.convnext_proj = nn.Linear(convnext_dim, fusion_dim)
         self.effnet_proj = nn.Linear(effnet_dim, fusion_dim)
-        
+
         # ── Cross-Attention Modules ─────────────────────────────────
         # Swin attends to ConvNeXt and EfficientNet
         self.swin_to_convnext = CrossAttention(dim=fusion_dim, num_heads=num_heads)
         self.swin_to_effnet = CrossAttention(dim=fusion_dim, num_heads=num_heads)
-        
+
         # ConvNeXt attends to Swin
         self.convnext_to_swin = CrossAttention(dim=fusion_dim, num_heads=num_heads)
-        
+
         # EfficientNet attends to Swin
         self.effnet_to_swin = CrossAttention(dim=fusion_dim, num_heads=num_heads)
-        
+
         # ── Learnable Branch Weights ────────────────────────────────
         self.branch_weights = nn.Parameter(torch.ones(3))  # [w_swin, w_convnext, w_effnet]
-        
+
         # ── Self-Attention Refinement ───────────────────────────────
         self.fusion_attention = SelfAttention(dim=fusion_dim, num_heads=num_heads)
 
@@ -465,7 +551,7 @@ class TripleBranchCrossAttention(nn.Module):
             )
         else:
             self.quantum_fusion = nn.Identity()
-        
+
         # Placement 2: Quantum Bottleneck (post-backbone, pre-fusion)
         self.use_quantum_bottleneck = use_quantum_bottleneck
         if use_quantum_bottleneck:
@@ -479,7 +565,7 @@ class TripleBranchCrossAttention(nn.Module):
                 entanglement=quantum_entanglement,
                 dropout=dropout,
                 multi_branch=True,
-                apply_to=['swin', 'convnext'],  # Skip EfficientNet for efficiency
+                apply_to=quantum_bottleneck_branches or ['swin', 'convnext'],
             )
         else:
             self.quantum_bottleneck = nn.Identity()
@@ -491,22 +577,22 @@ class TripleBranchCrossAttention(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(256, num_classes),
         )
-        
+
         # Store feature dims
         self.swin_dim = swin_dim
         self.convnext_dim = convnext_dim
         self.effnet_dim = effnet_dim
-    
+
     def extract_features(
         self,
         x: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Extract features from all three branches.
-        
+
         Args:
             x: Input images (B, 3, 224, 224).
-            
+
         Returns:
             (swin_feat, convnext_feat, effnet_feat)
         """
@@ -514,16 +600,16 @@ class TripleBranchCrossAttention(nn.Module):
         convnext_feat = self.convnext_branch.backbone(x)  # (B, convnext_dim)
         if self.quantum_feature_map_mode == 'vit':
             vit_tokens = self.vit_branch.extract_token_features(x)
-            effnet_feat = self.vit_branch.extract_cls_features(x)
+            effnet_feat = vit_tokens[:, 0]  # CLS token (was a second full backbone pass)
             effnet_feat = effnet_feat + self.feature_map_quantum(vit_tokens[:, 1:])
         else:
             effnet_map = self.efficientnet_backbone(x)
             effnet_feat = nn.functional.adaptive_avg_pool2d(effnet_map, (1, 1)).squeeze(-1).squeeze(-1)
             if self.quantum_feature_map_mode == 'cnn':
                 effnet_feat = effnet_feat + self.feature_map_quantum(effnet_map)
-        
+
         return swin_feat, convnext_feat, effnet_feat
-    
+
     def project_features(
         self,
         swin_feat: torch.Tensor,
@@ -534,9 +620,9 @@ class TripleBranchCrossAttention(nn.Module):
         swin_proj = self.swin_proj(swin_feat)
         convnext_proj = self.convnext_proj(convnext_feat)
         effnet_proj = self.effnet_proj(effnet_feat)
-        
+
         return swin_proj, convnext_proj, effnet_proj
-    
+
     def apply_cross_attention(
         self,
         swin_feat: torch.Tensor,
@@ -545,12 +631,12 @@ class TripleBranchCrossAttention(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Apply bidirectional cross-attention.
-        
+
         Args:
             swin_feat: Projected Swin features.
             convnext_feat: Projected ConvNeXt features.
             effnet_feat: Projected EfficientNet features.
-            
+
         Returns:
             Enhanced features from all branches.
         """
@@ -558,17 +644,17 @@ class TripleBranchCrossAttention(nn.Module):
         swin_enhanced = swin_feat + \
                        self.swin_to_convnext(swin_feat, convnext_feat, convnext_feat) + \
                        self.swin_to_effnet(swin_feat, effnet_feat, effnet_feat)
-        
+
         # ConvNeXt enhanced by attending to Swin
         convnext_enhanced = convnext_feat + \
                            self.convnext_to_swin(convnext_feat, swin_feat, swin_feat)
-        
+
         # EfficientNet enhanced by attending to Swin
         effnet_enhanced = effnet_feat + \
                          self.effnet_to_swin(effnet_feat, swin_feat, swin_feat)
-        
+
         return swin_enhanced, convnext_enhanced, effnet_enhanced
-    
+
     def fuse_features(
         self,
         swin_feat: torch.Tensor,
@@ -577,50 +663,48 @@ class TripleBranchCrossAttention(nn.Module):
     ) -> torch.Tensor:
         """
         Fuse features using learnable branch weights.
-        
+
         Args:
             swin_feat: Enhanced Swin features.
             convnext_feat: Enhanced ConvNeXt features.
             effnet_feat: Enhanced EfficientNet features.
-            
+
         Returns:
             Fused features (B, fusion_dim).
         """
         # Softmax-normalized weights
         weights = F.softmax(self.branch_weights, dim=0)  # (3,)
-        
+
         # Weighted fusion
         fused = weights[0] * swin_feat + \
                 weights[1] * convnext_feat + \
                 weights[2] * effnet_feat
-        
+
         return fused
-    
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """
-        Forward pass.
 
-        Args:
-            x: Input images (B, 3, 224, 224).
+    def _forward_logits(self, x: torch.Tensor) -> torch.Tensor:
+        # Placement 1: shared quantum stem before the three-way split
+        if self.use_quantum_stem:
+            x = self.quantum_stem(x)
 
-        Returns:
-            Logits (B, num_classes).
-        """
         # Extract features from all branches
         swin_feat, convnext_feat, effnet_feat = self.extract_features(x)
-
-        # Apply quantum bottlenecks if enabled (Placement 2)
-        if self.use_quantum_bottleneck:
-            swin_feat, convnext_feat, effnet_feat = self.quantum_bottleneck(
-                swin_feat, convnext_feat, effnet_feat
-            )
 
         # Project to common dimension
         swin_proj, convnext_proj, effnet_proj = self.project_features(
             swin_feat, convnext_feat, effnet_feat
         )
 
-        # Apply cross-attention enhancement
+        # Placement 2: quantum bottleneck per branch (post-backbone, pre-fusion).
+        # BUGFIX: applied AFTER projection so every branch has fusion_dim
+        # features (previously applied to raw backbone features, which only
+        # worked when the backbone width happened to equal fusion_dim).
+        if self.use_quantum_bottleneck:
+            swin_proj, convnext_proj, effnet_proj = self.quantum_bottleneck(
+                swin_proj, convnext_proj, effnet_proj
+            )
+
+        # Cross-attention enhancement
         swin_enhanced, convnext_enhanced, effnet_enhanced = self.apply_cross_attention(
             swin_proj, convnext_proj, effnet_proj
         )
@@ -628,63 +712,46 @@ class TripleBranchCrossAttention(nn.Module):
         # Weighted fusion
         fused = self.fuse_features(swin_enhanced, convnext_enhanced, effnet_enhanced)
 
-        # Apply quantum fusion if enabled (Placement 3)
+        # Placement 3: quantum fusion (post-fusion, pre-classification)
         if self.use_quantum_fusion:
             fused = self.quantum_fusion(fused)
 
-        # Self-attention refinement
         fused_refined = self.fusion_attention(fused)
+        return self.classifier(fused_refined)
 
-        # Classification
-        logits = self.classifier(fused_refined)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Forward pass. x: (B, 3, 224, 224) -> logits (B, num_classes)."""
+        return self._forward_logits(x)
 
-        return logits
-    
     def forward_with_weights(
         self,
         x: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Forward pass that also returns the softmax branch weights.
+
+        BUGFIX: uses exactly the same path as forward() (previously the
+        quantum layers were skipped here).
         """
-        Forward pass with branch weights for analysis.
-        
-        Args:
-            x: Input images.
-            
-        Returns:
-            (logits, branch_weights)
-        """
-        swin_feat, convnext_feat, effnet_feat = self.extract_features(x)
-        swin_proj, convnext_proj, effnet_proj = self.project_features(
-            swin_feat, convnext_feat, effnet_feat
-        )
-        swin_enhanced, convnext_enhanced, effnet_enhanced = self.apply_cross_attention(
-            swin_proj, convnext_proj, effnet_proj
-        )
-        fused = self.fuse_features(swin_enhanced, convnext_enhanced, effnet_enhanced)
-        fused_refined = self.fusion_attention(fused)
-        logits = self.classifier(fused_refined)
-        
-        weights = F.softmax(self.branch_weights, dim=0)
-        
-        return logits, weights
-    
+        logits = self._forward_logits(x)
+        return logits, F.softmax(self.branch_weights, dim=0)
+
     def compute_weight_regularization(self) -> torch.Tensor:
         """
         Compute regularization loss for branch weights.
-        
+
         Encourages balanced contribution from all branches.
-        
+
         Returns:
             Regularization loss.
         """
         weights = F.softmax(self.branch_weights, dim=0)
         # Penalize extreme weights (encourage balance)
         return entropy_regularization(weights.unsqueeze(0).unsqueeze(0), weight=self.entropy_weight)
-    
+
     def get_branch_weights(self) -> Dict[str, float]:
         """
         Get normalized branch weights.
-        
+
         Returns:
             Dictionary with branch weight values.
         """
@@ -720,6 +787,14 @@ def get_triple_branch_fusion(
     vit_d_model: int = 256,
     vit_num_heads: int = 4,
     vit_num_layers: int = 2,
+    use_quantum_stem: bool = False,
+    quantum_stem_n_qubits: int = 8,
+    quantum_stem_n_layers: int = 2,
+    quantum_stem_rotation_config: str = 'ry_rz',
+    quantum_stem_entanglement: str = 'cyclic',
+    quantum_stem_patch_size: int = 16,
+    quantum_bottleneck_branches: Optional[List[str]] = None,
+    pretrained: bool = True,
 ) -> TripleBranchCrossAttention:
     """
     Factory for Triple-Branch Cross-Attention Fusion (TBCA-Fusion).
@@ -773,4 +848,12 @@ def get_triple_branch_fusion(
         vit_d_model=vit_d_model,
         vit_num_heads=vit_num_heads,
         vit_num_layers=vit_num_layers,
+        use_quantum_stem=use_quantum_stem,
+        quantum_stem_n_qubits=quantum_stem_n_qubits,
+        quantum_stem_n_layers=quantum_stem_n_layers,
+        quantum_stem_rotation_config=quantum_stem_rotation_config,
+        quantum_stem_entanglement=quantum_stem_entanglement,
+        quantum_stem_patch_size=quantum_stem_patch_size,
+        quantum_bottleneck_branches=quantum_bottleneck_branches,
+        pretrained=pretrained,
     )

@@ -2,6 +2,10 @@
 
 **Research-grade deep learning framework for breast cancer classification using Transformers, Quantum-Enhanced Neural Networks, and Dual-Branch Fusion architectures.**
 
+> **Running the full study on a GPU server:** see [startup.md](startup.md). One command
+> (`mkdir -p logs && nohup bash run_server_auto_pipeline.sh > logs/nohup.out 2>&1 &`) sets up the
+> environment, downloads 7 image datasets + 4 GEO genomics cohorts, and runs every model unattended.
+
 ![Python](https://img.shields.io/badge/Python-3.9+-blue.svg)
 ![PyTorch](https://img.shields.io/badge/PyTorch-2.0+-ee4c2c.svg)
 ![CUDA](https://img.shields.io/badge/CUDA-11.8+-76b900.svg)

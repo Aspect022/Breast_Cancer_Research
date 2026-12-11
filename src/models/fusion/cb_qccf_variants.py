@@ -181,14 +181,27 @@ class ClassBalancedQuantumClassicalFusion(nn.Module):
                 nn.Sequential(*list(backbone.children())[:-1]),
                 nn.Flatten(),
             )
-        elif name == 'efficientnet_b3':
-            from ..efficientnet import get_efficientnet_b3
-            backbone = get_efficientnet_b3(num_classes=2)
-            self.quantum_feature_extractor = backbone.features
-        elif name == 'efficientnet_b5':
-            from ..efficientnet import get_efficientnet_b5
-            backbone = get_efficientnet_b5(num_classes=2)
-            self.quantum_feature_extractor = backbone.features
+        elif name in ('efficientnet_b3', 'efficientnet_b5'):
+            from ..efficientnet import get_efficientnet_b3, get_efficientnet_b5
+            backbone = (get_efficientnet_b3 if name == 'efficientnet_b3' else get_efficientnet_b5)(num_classes=2)
+            # BUGFIX: .features returns a (B, C, 7, 7) map; it must be pooled to
+            # (B, C) before the Linear projector (previous runs crashed with
+            # "mat1 and mat2 shapes cannot be multiplied (200704x7 and 2048x256)").
+            self.quantum_feature_extractor = nn.Sequential(
+                backbone.features,
+                nn.AdaptiveAvgPool2d(1),
+                nn.Flatten(),
+            )
+        elif name in ('convnext_small', 'convnext_tiny', 'swin_small', 'swin_tiny'):
+            # BUGFIX: cb_qccf_swin_convnet uses convnext_small here, which was
+            # never implemented ("Unknown quantum backbone: convnext_small").
+            from ..transformer import get_convnext_small, get_convnext_tiny, get_swin_small, get_swin_tiny
+            factory = {
+                'convnext_small': get_convnext_small, 'convnext_tiny': get_convnext_tiny,
+                'swin_small': get_swin_small, 'swin_tiny': get_swin_tiny,
+            }[name]
+            backbone = factory(num_classes=2, pretrained=True, dropout=dropout)
+            self.quantum_feature_extractor = backbone.backbone  # pooled (B, 768)
         else:
             raise ValueError(f"Unknown quantum backbone: {name}")
         
@@ -215,6 +228,10 @@ class ClassBalancedQuantumClassicalFusion(nn.Module):
             'resnet34': 512,
             'efficientnet_b3': 1536,
             'efficientnet_b5': 2048,
+            'convnext_small': 768,
+            'convnext_tiny': 768,
+            'swin_small': 768,
+            'swin_tiny': 768,
         }
         return dims.get(name, 512)
     

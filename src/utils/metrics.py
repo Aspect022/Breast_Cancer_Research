@@ -53,18 +53,21 @@ def compute_metrics(y_true, y_probs, num_classes, class_names=None):
 
     # ── Core Metrics ──
     acc = accuracy_score(y_true, y_pred)
+    # BUGFIX: always score against the FULL label set; otherwise a class that is
+    # absent from a split shrinks the confusion matrix and cm[i, i] crashes.
+    all_labels = list(range(num_classes))
 
     precision_macro = precision_score(y_true, y_pred, average='macro', zero_division=0)
     precision_weighted = precision_score(y_true, y_pred, average='weighted', zero_division=0)
-    precision_per_class = precision_score(y_true, y_pred, average=None, zero_division=0)
+    precision_per_class = precision_score(y_true, y_pred, average=None, labels=all_labels, zero_division=0)
 
     recall_macro = recall_score(y_true, y_pred, average='macro', zero_division=0)
     recall_weighted = recall_score(y_true, y_pred, average='weighted', zero_division=0)
-    recall_per_class = recall_score(y_true, y_pred, average=None, zero_division=0)
+    recall_per_class = recall_score(y_true, y_pred, average=None, labels=all_labels, zero_division=0)
 
     f1_macro = f1_score(y_true, y_pred, average='macro', zero_division=0)
     f1_weighted = f1_score(y_true, y_pred, average='weighted', zero_division=0)
-    f1_per_class = f1_score(y_true, y_pred, average=None, zero_division=0)
+    f1_per_class = f1_score(y_true, y_pred, average=None, labels=all_labels, zero_division=0)
 
     # ── AUC-ROC ──
     try:
@@ -74,16 +77,19 @@ def compute_metrics(y_true, y_probs, num_classes, class_names=None):
         elif num_classes == 2:
             auc_score = roc_auc_score(y_true, y_probs[:, 1])
         else:
-            auc_score = roc_auc_score(
-                y_true, y_probs, multi_class='ovr', average='macro'
-            )
+            # One-vs-rest AUC averaged over the classes present in y_true
+            # (OVR AUC is undefined for a class with no positives).
+            present = unique_labels.tolist()
+            auc_score = float(np.mean([
+                roc_auc_score((y_true == c).astype(int), y_probs[:, c]) for c in present
+            ]))
     except ValueError:
         auc_score = 0.0
 
     # ── Confusion Matrix ──
-    cm = confusion_matrix(y_true, y_pred)
+    cm = confusion_matrix(y_true, y_pred, labels=all_labels)
     report = classification_report(
-        y_true, y_pred, target_names=class_names, zero_division=0
+        y_true, y_pred, labels=all_labels, target_names=class_names, zero_division=0
     )
 
     # ── Medical-Grade Metrics ──
@@ -306,6 +312,8 @@ def plot_roc_curve(y_true, y_probs, num_classes, class_names, output_dir, task_n
     else:
         y_true_bin = label_binarize(y_true, classes=list(range(num_classes)))
         for i in range(num_classes):
+            if y_true_bin[:, i].sum() == 0:
+                continue  # class absent from this split
             fpr, tpr, _ = roc_curve(y_true_bin[:, i], y_probs[:, i])
             roc_auc_val = auc(fpr, tpr)
             label = class_names[i] if class_names else f'Class {i}'

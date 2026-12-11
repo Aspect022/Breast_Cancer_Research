@@ -106,8 +106,10 @@ class SwinTransformerWrapper(nn.Module):
             )
             print(f"✅ Loaded Swin-{variant.upper()} (img_size={img_size})")
         except Exception as e:
-            print(f"⚠️  Warning: Could not load pretrained Swin-{variant}: {e}")
-            print("  Creating model without pretrained weights...")
+            if pretrained:
+                # Never silently fall back to random weights in a research run:
+                # the results would be reported as "pretrained" but would not be.
+                raise RuntimeError(f"Could not load pretrained Swin-{variant} weights: {e}") from e
             self.backbone = timm.create_model(
                 config['model_name'],
                 pretrained=False,
@@ -116,6 +118,13 @@ class SwinTransformerWrapper(nn.Module):
                 global_pool='avg',
             )
         
+        # BUGFIX: Swin-V2 (window16_256) is built for 256x256 inputs, but every
+        # dataloader produces 224x224. timm's patch embedding rejects other
+        # sizes, so resize on the fly in a pre-hook (keeps state_dict keys and
+        # also covers callers that use self.backbone(x) directly, e.g. fusion).
+        self.img_size = img_size
+        self.backbone.register_forward_pre_hook(self._resize_input_hook)
+
         # Get feature dimension from backbone
         feature_dim = self.backbone.num_features
         
@@ -135,12 +144,20 @@ class SwinTransformerWrapper(nn.Module):
                 param.requires_grad = False
             print(f"  ℹ️  Backbone frozen - only training classification head")
     
+    def _resize_input_hook(self, module, args):
+        x = args[0]
+        if x.shape[-2:] != (self.img_size, self.img_size):
+            x = nn.functional.interpolate(
+                x, size=(self.img_size, self.img_size), mode='bilinear', align_corners=False
+            )
+        return (x,) + tuple(args[1:])
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
         Forward pass.
 
         Args:
-            x: Input images (B, 3, H, W) where H, W = 224 or 256 depending on variant.
+            x: Input images (B, 3, H, W); resized to the variant's native size if needed.
 
         Returns:
             Logits (B, num_classes).

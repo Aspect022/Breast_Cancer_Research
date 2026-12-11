@@ -93,8 +93,8 @@ class DeiTWithDistillation(nn.Module):
             )
             print(f"✅ Loaded DeiT-{variant.upper()} (distilled)")
         except Exception as e:
-            print(f"⚠️  Warning: Could not load pretrained DeiT-{variant}: {e}")
-            print("  Creating model without pretrained weights...")
+            if pretrained:
+                raise RuntimeError(f"Could not load pretrained DeiT-{variant} weights: {e}") from e
             self.backbone = timm.create_model(
                 config['model_name'],
                 pretrained=False,
@@ -141,7 +141,7 @@ class DeiTWithDistillation(nn.Module):
         """
         # Extract features using DeiT backbone
         # DeiT returns features for all tokens including CLS and distillation tokens
-        features = self.backbone(x)  # (B, num_tokens, feature_dim)
+        features = self.backbone.forward_features(x)  # (B, num_tokens, feature_dim); BUGFIX: backbone(x) is already pooled for distilled DeiT
         
         # Get CLS token features (first token)
         cls_features = features[:, 0]  # (B, feature_dim)
@@ -161,7 +161,7 @@ class DeiTWithDistillation(nn.Module):
         Returns:
             (main_logits, distill_logits) for distillation training.
         """
-        features = self.backbone(x)
+        features = self.backbone.forward_features(x)
         cls_features = features[:, 0]
         
         # Main classification
@@ -182,7 +182,7 @@ class DeiTWithDistillation(nn.Module):
     
     def get_features(self, x: torch.Tensor) -> torch.Tensor:
         """Extract CLS token feature vector for fusion."""
-        features = self.backbone(x)
+        features = self.backbone.forward_features(x)
         return features[:, 0]  # Return CLS token
 
 
@@ -238,7 +238,8 @@ class DeiTWithoutDistillation(nn.Module):
             )
             print(f"✅ Loaded DeiT-{variant.upper()} (no distillation)")
         except Exception as e:
-            print(f"⚠️  Warning: Could not load pretrained DeiT-{variant}: {e}")
+            if pretrained:
+                raise RuntimeError(f"Could not load pretrained DeiT-{variant} weights: {e}") from e
             self.backbone = timm.create_model(
                 config['model_name'],
                 pretrained=False,
@@ -260,12 +261,12 @@ class DeiTWithoutDistillation(nn.Module):
                 param.requires_grad = False
     
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        features = self.backbone(x)
+        features = self.backbone.forward_features(x)
         cls_features = features[:, 0]
         return self.classifier(cls_features)
     
     def get_features(self, x: torch.Tensor) -> torch.Tensor:
-        features = self.backbone(x)
+        features = self.backbone.forward_features(x)
         return features[:, 0]
 
 

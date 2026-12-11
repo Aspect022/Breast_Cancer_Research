@@ -1,287 +1,110 @@
-# Startup Guide: Full Breast Cancer Research Pipeline
+# Startup Guide — one command, fully unattended
 
-This file is the handoff guide for running the full project on a Linux GPU
-server. Follow it from top to bottom. The main goal is that you can start the
-pipeline once, leave it running, and come back later to logs and saved results.
-
-## One Command To Run Everything
-
-From the repository root on the server, run:
+## 0. Before the first run (once)
 
 ```bash
-mkdir -p logs
-nohup bash run_server_auto_pipeline.sh > logs/server_auto_pipeline.out 2>&1 &
-tail -f logs/server_auto_pipeline.out
+git clone https://github.com/Aspect022/Breast_Cancer_Research.git
+cd Breast_Cancer_Research
+echo "YOUR_WANDB_API_KEY" > .wandb_key        # gitignored; or: export WANDB_API_KEY=...
+# optional, only if Kaggle downloads are refused anonymously:
+#   mkdir -p ~/.kaggle && cp kaggle.json ~/.kaggle/ && chmod 600 ~/.kaggle/kaggle.json
 ```
 
-That command starts the full unattended runner in the background and streams the
-live log. You can close the SSH session after confirming it has started.
-
-To check progress later:
+## 1. The command
 
 ```bash
-tail -f logs/server_auto_pipeline.out
+mkdir -p logs && nohup bash run_server_auto_pipeline.sh > logs/nohup.out 2>&1 &
 ```
 
-## What The Startup Script Does
+Log out whenever you like. Watch it with `tail -f logs/nohup.out`.
+Re-running the same command **resumes** (finished folds/models are skipped).
 
-The script `run_server_auto_pipeline.sh` performs the full setup and execution:
-
-1. Creates or reuses `.venv`.
-2. Installs Python packages from `requirements.txt`.
-3. Installs PyTorch using the CUDA 12.8 wheel index by default.
-4. Installs genomics dependencies.
-5. Checks that CUDA/GPU is visible.
-6. Checks each dataset path.
-7. Downloads datasets that can be downloaded automatically on the server.
-8. Runs genomics models.
-9. Runs histopathology models.
-10. Validates that result CSV files were created.
-11. Saves logs and outputs.
-
-The script is strict on purpose. It does not create fake or simulated research
-data. If a required real dataset is missing and cannot be downloaded, it stops
-with a clear error.
-
-## Datasets Used
-
-This project uses the following datasets.
-
-| Dataset | Purpose | Used By | Default Path |
-|---|---|---|---|
-| BreakHis | Breast histopathology image classification | CNN, transformer, quantum, fusion, TBCA/triple-branch models | `data/BreaKHis_v1` |
-| WBCD | Small tabular breast cancer dataset | Optional classical/clinical checks and baseline dataset availability | `data/WBCD/wbcd.csv` |
-| GEO TNBC cohorts | Genomics model experiments for TNBC pCR/RD prediction | `run_genomic.py` baseline genomics models | `data/geo_tnbc/raw` and `data/geo_tnbc/processed` |
-
-## Automatic Dataset Downloads
-
-The startup script downloads the datasets on the server whenever possible.
-
-| Dataset | Automatic Download Method | Server Requirement |
-|---|---|---|
-| BreakHis | Kaggle API dataset download | Kaggle credentials must already be configured on the server |
-| WBCD | Direct URL download from UCI | `curl` or `wget` |
-| GEO raw cohorts | Direct URL download from NCBI GEO FTP | `curl` or `wget` |
-| GEO processed CSVs | Not generated automatically | Must already exist in `data/geo_tnbc/processed` |
-
-## Dataset Storage Paths
-
-Keep the paths exactly like this unless you also update the config files.
-
-```text
-data/
-  BreaKHis_v1/
-    histology_slides/
-      breast/
-        benign/
-        malignant/
-
-  WBCD/
-    wbcd.csv
-
-  geo_tnbc/
-    raw/
-      GSE25066_family.soft.gz
-      GSE20271_family.soft.gz
-      GSE20194_family.soft.gz
-      GSE32646_family.soft.gz
-
-    processed/
-      combined_325_genes_100.csv
-      combined_325_genes_500.csv
-      labels_pcr_rd.csv
-```
-
-The histopathology path is also configured in:
-
-```text
-config.yaml
-```
-
-The genomics path is also configured in:
-
-```text
-config_genomics_rtx5050.yaml
-```
-
-If your server stores data somewhere else, either edit those config files or run
-with environment variables:
+Useful variants:
 
 ```bash
-BREAKHIS_ROOT=/absolute/path/to/BreaKHis_v1 \
-GEO_ROOT=/absolute/path/to/geo_tnbc \
-nohup bash run_server_auto_pipeline.sh > logs/server_auto_pipeline.out 2>&1 &
+SMOKE_TEST=1 nohup bash run_server_auto_pipeline.sh > logs/nohup.out 2>&1 &   # quick 1-epoch pass first, then the real run
+RUN_PROFILE=full nohup bash run_server_auto_pipeline.sh > logs/nohup.out 2>&1 &  # full zoo on EVERY dataset (weeks)
+ONLY_DATASETS="breakhis busbra" RUN_GENOMICS=0 nohup bash run_server_auto_pipeline.sh > logs/nohup.out 2>&1 &
+CUDA_VISIBLE_DEVICES=1 nohup bash run_server_auto_pipeline.sh > logs/nohup.out 2>&1 &
 ```
 
-## Manual Download Links If Automatic Download Fails
+## 2. What the script does
 
-Use these links only if the automatic server download fails.
+1. Creates `.venv`, installs the PyTorch CUDA wheel matching the server's driver
+   (auto-detected from `nvidia-smi`, falls back to older CUDA builds), then `requirements.txt`.
+2. W&B: online if `.wandb_key`/`WANDB_API_KEY` works, otherwise offline into `wandb_logs/`
+   (upload later with `wandb sync wandb_logs/wandb/offline-run-*`). Logging problems never stop training.
+3. Pre-downloads all ImageNet backbones (timm + torchvision).
+4. Downloads + indexes the image datasets (`scripts/prepare_datasets.py`). A dataset that fails
+   to download is skipped and reported in `data/dataset_status.json`; the rest still run.
+5. Genomics: downloads 4 GEO cohorts, builds TNBC pCR/RD tables
+   (`scripts/genomics/prepare_geo_tnbc.py`), trains the genomics baselines.
+6. Runs every entry of `experiments.yaml`, one dataset/task after another
+   (each in its own process — a crash in one cannot stop the others).
+7. Merges all tables into `outputs/ALL_RESULTS.csv`.
 
-### BreakHis
+## 3. Datasets (all downloaded automatically)
 
-Primary automatic method:
+| key | modality | source | images / patients | tasks |
+|---|---|---|---|---|
+| `breakhis` | histopathology | Kaggle `ambarish/breakhis` | 7,909 / 82 | binary, multi (8 subtypes) |
+| `busbra` | ultrasound | Zenodo 7730709 | 1,875 / 1,064 | binary |
+| `busi` | ultrasound | Kaggle `aryashah2k/breast-ultrasound-images-dataset` | 780 / – | binary, multi (normal/benign/malignant) |
+| `cbis_ddsm` | mammography ROI crops | Kaggle `awsaf49/cbis-ddsm-breast-cancer-image-dataset` | ~3,560 / ~1,500 | binary |
+| `bach` | histology microscopy | Zenodo 3632035 (ICIAR 2018) | 400 / – | binary, multi (4 classes) |
+| `idc` | histopathology patches | Kaggle `paultimothymooney/breast-histopathology-images` | 10,000 of 277k / 279 | binary |
+| `pcam` | lymph-node patches | Zenodo 2546921 (valid+test) | 10,000 / Camelyon16 slides | binary |
+| `geo_tnbc` | gene expression | NCBI GEO GSE25066, GSE20271, GSE20194, GSE32646 | 270 TNBC patients | pCR vs RD |
 
-```text
-Kaggle dataset id: ambarish/breakhis
+All image datasets use the **same models unchanged**: every image is converted to RGB
+(grayscale ultrasound/mammograms are replicated to 3 channels) and resized to 224×224 with
+ImageNet normalisation. Splits are always **patient-grouped** (fixed 15% test hold-out +
+StratifiedGroupKFold on the rest); datasets without patient IDs (BUSI, BACH) group per image.
+
+## 4. Models
+
+Full zoo (BreakHis binary): EfficientNet-B3/B5, CNN+ViT-Hybrid, ViT-Tiny, Swin-T/S/V2-S,
+ConvNeXt-T/S, DeiT-T/S/B, DualBranch-Fusion, QENN (RY, RY+RZ, U3, RX+RY+RZ),
+Quantum-Enhanced-Fusion, CB-QCCF (+ConvEff, +SwinConv), MSQ-Fusion, Ensemble-Distillation,
+TripleBranch-Fusion, TBCA-Quantum-Fusion, TBCA-Quantum-Bottleneck, TBCA-CNN-FeatureMap-Quantum,
+TBCA-ViT-FeatureMap-Quantum, **TBCA-Quantum-Stem**, **TBCA-Quantum-Complete** (31 models).
+
+Core set (all other datasets): EfficientNet-B3/B5, Swin-S, ConvNeXt-S, DeiT-S, CNN+ViT-Hybrid,
+QENN-U3, DualBranch-Fusion, Quantum-Enhanced-Fusion, TripleBranch-Fusion, TBCA-Quantum-Fusion,
+TBCA-Quantum-Bottleneck, TBCA-Quantum-Stem, TBCA-Quantum-Complete (14 models).
+
+**New: TBCA-Quantum-Stem** — a quanvolution-style quantum layer runs on the image *before* it is
+split into the Swin / ConvNeXt / EfficientNet branches: 16×16 patches → 8-qubit angle encoding →
+2-layer RY+RZ circuit with CNOT ring → ⟨Z⟩ maps → zero-initialised 1×1 conv → residual add.
+**TBCA-Quantum-Complete** = quantum stem + quantum bottleneck on all three branches + quantum fusion.
+
+## 5. Expected run time (single A100, from previous BreakHis runtimes)
+
+| stage | approx. |
+|---|---|
+| setup + downloads | 1–2 h |
+| genomics | < 1 h |
+| BreakHis binary, full zoo (31 models × 5 folds) | ~3.5 days |
+| 9 further dataset/task runs, core set | ~8–10 days |
+
+Early stopping usually shortens this. Order of `experiments.yaml` puts the most important results first.
+
+## 6. Results
+
+```
+outputs/ALL_RESULTS.csv                         every dataset/task/model, mean ± std over folds
+outputs/<dataset>_<task>/comparison.csv         per dataset/task
+outputs/<dataset>_<task>/<Model>/               per-fold CSV/JSON, ROC, confusion matrix, curves
+outputs_genomics/comparison_geo_tnbc.csv        genomics
+data/geo_tnbc/processed/prep_report.json        cohort counts, removed duplicate patients
+logs/pipeline_<time>.log, logs/<dataset>_<task>.log
 ```
 
-Kaggle page:
+W&B: project `breast-cancer-multidataset-2026`, one run per dataset/task/model, grouped by
+`<dataset>-<task>`; curves vs `global_epoch`, per-fold test metrics, plots, and a `fold_results` table.
 
-```text
-https://www.kaggle.com/datasets/ambarish/breakhis
-```
+## 7. Disk
 
-Official dataset page:
-
-```text
-https://web.inf.ufpr.br/vri/databases/breast-cancer-histopathological-database-breakhis/
-```
-
-Expected storage after extraction:
-
-```text
-data/BreaKHis_v1/
-```
-
-If Kaggle extracts into a different folder under `data/`, move or point
-`BREAKHIS_ROOT` to the folder that contains the BreakHis image tree.
-
-### WBCD
-
-Direct URL:
-
-```text
-https://archive.ics.uci.edu/ml/machine-learning-databases/breast-cancer-wisconsin/breast-cancer-wisconsin.data
-```
-
-Expected storage:
-
-```text
-data/WBCD/wbcd.csv
-```
-
-### GEO TNBC Raw Cohorts
-
-The startup script downloads these files automatically from NCBI:
-
-```text
-https://ftp.ncbi.nlm.nih.gov/geo/series/GSE25nnn/GSE25066/soft/GSE25066_family.soft.gz
-https://ftp.ncbi.nlm.nih.gov/geo/series/GSE20nnn/GSE20271/soft/GSE20271_family.soft.gz
-https://ftp.ncbi.nlm.nih.gov/geo/series/GSE20nnn/GSE20194/soft/GSE20194_family.soft.gz
-https://ftp.ncbi.nlm.nih.gov/geo/series/GSE32nnn/GSE32646/soft/GSE32646_family.soft.gz
-```
-
-Expected storage:
-
-```text
-data/geo_tnbc/raw/
-```
-
-### GEO TNBC Processed Files
-
-These files are required for `run_genomic.py`:
-
-```text
-data/geo_tnbc/processed/combined_325_genes_100.csv
-data/geo_tnbc/processed/combined_325_genes_500.csv
-data/geo_tnbc/processed/labels_pcr_rd.csv
-```
-
-The startup script checks for them before running genomics. If they are missing,
-the script stops and prints the missing file names. It does not create synthetic
-genomics data.
-
-## Kaggle Setup For BreakHis
-
-BreakHis is downloaded through Kaggle. On the server, Kaggle credentials should
-already be configured. If not, place `kaggle.json` here:
-
-```text
-~/.kaggle/kaggle.json
-```
-
-Then secure it:
-
-```bash
-chmod 600 ~/.kaggle/kaggle.json
-```
-
-You can verify Kaggle access with:
-
-```bash
-kaggle datasets files ambarish/breakhis
-```
-
-The startup script also installs the Python `kaggle` package through
-`requirements.txt`.
-
-## Expected Result Files
-
-After a successful full run, check these files:
-
-```text
-outputs/comparison_binary.csv
-outputs_genomics/comparison_geo_tnbc.csv
-```
-
-Logs are saved here:
-
-```text
-logs/server_auto_pipeline.out
-logs/server_auto_pipeline_<timestamp>.log
-logs/histology_<timestamp>.log
-logs/genomics_<timestamp>.log
-```
-
-Model checkpoints and detailed outputs are saved under:
-
-```text
-outputs/
-outputs_genomics/
-```
-
-## Common Run Options
-
-Run only histopathology models:
-
-```bash
-RUN_GENOMICS=0 nohup bash run_server_auto_pipeline.sh > logs/server_auto_pipeline.out 2>&1 &
-```
-
-Run only genomics models:
-
-```bash
-RUN_HISTOLOGY=0 nohup bash run_server_auto_pipeline.sh > logs/server_auto_pipeline.out 2>&1 &
-```
-
-Use A100 genomics config:
-
-```bash
-GENOMICS_CONFIG=config_genomics_a100.yaml nohup bash run_server_auto_pipeline.sh > logs/server_auto_pipeline.out 2>&1 &
-```
-
-Run selected histology models only:
-
-```bash
-HISTOLOGY_MODELS="triple_branch_fusion triple_branch_fusion_quantum" \
-nohup bash run_server_auto_pipeline.sh > logs/server_auto_pipeline.out 2>&1 &
-```
-
-Disable the strict CUDA check for a CPU smoke test:
-
-```bash
-REQUIRE_CUDA=0 nohup bash run_server_auto_pipeline.sh > logs/server_auto_pipeline.out 2>&1 &
-```
-
-## Final Checklist Before Running
-
-Before starting the long run, confirm:
-
-1. You are in the repository root.
-2. The server has Python 3.10 or 3.11.
-3. The GPU driver is installed and `nvidia-smi` works.
-4. Kaggle credentials exist at `~/.kaggle/kaggle.json`.
-5. If running genomics, the processed GEO CSV files exist in `data/geo_tnbc/processed`.
-6. You have enough disk space for datasets, checkpoints, and outputs.
-
-Then run the one command from the top of this file.
+~40 GB for datasets (BACH archive is 10 GB, deleted after extraction) plus outputs.
+Fold checkpoints are deleted after each model finishes, except distillation teachers
+(set `output.keep_checkpoints: true` in `config.yaml` to keep everything).

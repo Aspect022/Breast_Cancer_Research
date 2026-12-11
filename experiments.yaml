@@ -1,0 +1,44 @@
+# ══════════════════════════════════════════════════════════════════
+# Experiment plan for the unattended run (run_all_experiments.py)
+# ══════════════════════════════════════════════════════════════════
+# Runs top-to-bottom. Each entry = one dataset/task with a list of models.
+# Model hyper-parameters come from config.yaml. Everything is resumable:
+# re-launching skips finished folds/models.
+#
+# Order is chosen so the most important results land first:
+#   1. BreakHis binary   - the FULL model zoo (primary paper table)
+#   2. New datasets      - the "core" set (baselines + TBCA quantum family)
+#   3. Multiclass tasks
+#   4. Large patch datasets (IDC, PCam) last - they take the longest
+#
+# Use RUN_PROFILE=full to run the full zoo on every dataset (many weeks).
+
+model_sets:
+  full: all            # every enabled model in config.yaml
+  core:
+    - efficientnet
+    - efficientnet_b5
+    - swin_small
+    - convnext_small
+    - deit_small
+    - hybrid_vit
+    - qenn_u3
+    - dual_branch_fusion
+    - quantum_enhanced_fusion
+    - triple_branch_fusion
+    - triple_branch_fusion_quantum
+    - triple_branch_fusion_bottleneck
+    - triple_branch_fusion_quantum_stem
+    - triple_branch_fusion_quantum_complete
+
+experiments:
+  - {dataset: breakhis,  task: binary, models: full}
+  - {dataset: busbra,    task: binary, models: core}
+  - {dataset: busi,      task: binary, models: core}
+  - {dataset: cbis_ddsm, task: binary, models: core}
+  - {dataset: bach,      task: binary, models: core}
+  - {dataset: breakhis,  task: multi,  models: core}
+  - {dataset: bach,      task: multi,  models: core}
+  - {dataset: busi,      task: multi,  models: core}
+  - {dataset: idc,       task: binary, models: core}
+  - {dataset: pcam,      task: binary, models: core}

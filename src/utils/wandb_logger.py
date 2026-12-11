@@ -1,45 +1,73 @@
 """
-Weights & Biases Integration for Breast Cancer Classification Project.
+Weights & Biases integration for the breast-cancer experiments.
 
-Provides:
-- Experiment tracking
-- Model weight/bias logging
-- Gradient monitoring
-- Confusion matrix & ROC curve logging
-- Real-time metric visualization
+API key resolution (first match wins) — the key is NEVER read from git:
+    1. WANDB_API_KEY environment variable
+    2. <project root>/.wandb_key  (one line, gitignored)
+    3. ~/.netrc entry created by `wandb login`
 
-Usage:
-    from src.utils.wandb_logger import WandBLogger
-    
-    logger = WandBLogger(project="breast-cancer", config=cfg)
-    logger.log_metrics({"accuracy": 0.95, "loss": 0.05})
-    logger.log_model(model, epoch=10)
+If no key is found, or the W&B servers cannot be reached, the run falls back to
+offline mode (sync later with `wandb sync wandb_logs/wandb/offline-run-*`) and
+training is NEVER interrupted by logging problems.
+
+One W&B run = one (dataset, task, model). All folds go into the same run:
+    - per-epoch curves are logged against `global_epoch` (monotonic across folds)
+      with keys `train/*`, `val/*` plus `fold`, and per-fold keys `fold{k}/*`
+    - per-fold test metrics go to `test_fold/*` and a `fold_results` table
+    - mean/std over folds go to the run summary (`summary/*`)
+    - plots (ROC, confusion matrix, curves) are uploaded as images
 """
 
+from __future__ import annotations
+
 import os
-import torch
-import torch.nn as nn
-import numpy as np
-from typing import Dict, Optional, List, Any
-from pathlib import Path
-import wandb
 from datetime import datetime
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+import torch.nn as nn
 import yaml
+
+try:
+    import wandb
+    WANDB_AVAILABLE = True
+except Exception:  # pragma: no cover - wandb missing
+    wandb = None
+    WANDB_AVAILABLE = False
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def resolve_wandb_api_key() -> Optional[str]:
+    """Find a W&B API key without ever reading it from a tracked file."""
+    key = os.environ.get('WANDB_API_KEY', '').strip()
+    if key:
+        return key
+    key_file = os.path.join(PROJECT_ROOT, '.wandb_key')
+    if os.path.exists(key_file):
+        with open(key_file, 'r', encoding='utf-8') as fh:
+            key = fh.read().strip()
+        if key:
+            os.environ['WANDB_API_KEY'] = key
+            return key
+    return None
+
+
+def load_wandb_settings(path: str = 'wandb_config.yaml') -> Dict[str, Any]:
+    if not os.path.isabs(path):
+        path = os.path.join(PROJECT_ROOT, path)
+    if not os.path.exists(path):
+        return {}
+    with open(path, 'r', encoding='utf-8') as fh:
+        cfg = yaml.safe_load(fh) or {}
+    cfg = cfg.get('wandb', cfg) if isinstance(cfg.get('wandb', None), dict) else cfg
+    cfg.pop('api_key', None)  # keys in tracked files are ignored on purpose
+    return cfg
 
 
 class WandBLogger:
-    """
-    Weights & Biases logger for breast cancer classification experiments.
-    
-    Features:
-    - Automatic metric logging
-    - Model weight/bias histograms
-    - Gradient monitoring
-    - Confusion matrix visualization
-    - ROC curve logging
-    - Model checkpoint saving
-    """
-    
+    """Fault-tolerant W&B logger (one run per dataset/task/model)."""
+
     def __init__(
         self,
         project: str = "breast-cancer-final",
@@ -47,113 +75,109 @@ class WandBLogger:
         wandb_config_path: str = "wandb_config.yaml",
         run_name: Optional[str] = None,
         tags: Optional[List[str]] = None,
+        group: Optional[str] = None,
+        job_type: str = "train",
         log_dir: str = "wandb_logs",
     ):
-        """
-        Initialize W&B logger.
-        
-        Args:
-            project: W&B project name.
-            config: Experiment configuration dict.
-            wandb_config_path: Path to W&B config file.
-            run_name: Custom run name.
-            tags: Additional tags for the run.
-            log_dir: Directory for local logs.
-        """
         self.project = project
         self.config = config or {}
-        self.log_dir = log_dir
+        self.wandb_cfg = load_wandb_settings(wandb_config_path)
+        self.run_name = run_name or f"breast_cancer_{datetime.now():%Y%m%d_%H%M%S}"
+        self.tags = list(tags or []) + list(self.wandb_cfg.get('tags', []) or [])
+        self.group = group
+        self.job_type = job_type
+        self.log_dir = os.path.join(PROJECT_ROOT, log_dir) if not os.path.isabs(log_dir) else log_dir
         self.initialized = False
         self.current_run = None
-        
-        # Load W&B config from file
-        self.wandb_cfg = self._load_wandb_config(wandb_config_path)
-        
-        # Set API key
-        if self.wandb_cfg.get('api_key'):
-            os.environ['WANDB_API_KEY'] = self.wandb_cfg['api_key']
-        
-        # Generate run name if not provided
-        if run_name is None:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            run_name = f"breast_cancer_{timestamp}"
-        
-        self.run_name = run_name
-        self.tags = tags or self.wandb_cfg.get('tags', [])
-        
-        # Create log directory
+        self.mode = 'disabled'
         os.makedirs(self.log_dir, exist_ok=True)
-    
-    def _load_wandb_config(self, config_path: str) -> Dict:
-        """Load W&B configuration from YAML file."""
-        if os.path.exists(config_path):
-            with open(config_path, 'r') as f:
-                full_config = yaml.safe_load(f) or {}
-                if 'wandb' in full_config and isinstance(full_config['wandb'], dict):
-                    return full_config['wandb']
-                return full_config
-        return {}
-    
-    def init(
-        self,
-        model: Optional[nn.Module] = None,
-        model_name: str = "model",
-    ):
-        """
-        Initialize W&B run.
-        
-        Args:
-            model: PyTorch model to log architecture.
-            model_name: Name for the model in W&B.
-        """
-        if self.initialized:
+
+    # ── lifecycle ────────────────────────────────────────────────
+    def init(self, model: Optional[nn.Module] = None, model_name: str = "model") -> None:
+        if self.initialized or not WANDB_AVAILABLE:
+            if not WANDB_AVAILABLE:
+                print("⚠ wandb is not installed; W&B logging disabled")
             return
-        
-        # Prepare W&B config
-        wandb_cfg = {
-            'project': self.project or self.wandb_cfg.get('project', 'breast-cancer-final'),
-            'name': self.run_name,
-            'tags': self.tags,
-            'config': self.config,
-            'dir': self.log_dir,
-            'save_code': self.wandb_cfg.get('save_code', True),
-            'reinit': True,  # Allow reinitialization for new model
-        }
-        
-        # Set entity if provided
-        if self.wandb_cfg.get('entity'):
-            wandb_cfg['entity'] = self.wandb_cfg['entity']
-        
-        # Initialize W&B
-        wandb.init(**wandb_cfg)
-        self.current_run = wandb.run
-        self.initialized = True
-        
-        # Log model architecture
-        if model is not None and self.wandb_cfg.get('log_architecture', False):
-            self.log_model_architecture(model, model_name)
-        
-        print(f"✓ W&B initialized: {wandb.run.url}")
-    
-    def log_metrics(
-        self,
-        metrics: Dict[str, float],
-        step: Optional[int] = None,
-        commit: bool = True,
-    ):
-        """
-        Log metrics to W&B.
-        
-        Args:
-            metrics: Dictionary of metric name -> value.
-            step: Training step/epoch.
-            commit: Save metrics to history.
-        """
+
+        if wandb.run is not None:  # never let a previous run swallow this one
+            wandb.finish()
+
+        has_key = resolve_wandb_api_key() is not None
+        requested_mode = os.environ.get('WANDB_MODE', 'online' if has_key else 'offline')
+        if requested_mode == 'online' and not has_key:
+            print("⚠ No W&B API key (WANDB_API_KEY or .wandb_key); logging offline")
+            requested_mode = 'offline'
+
+        base = dict(
+            project=self.project,
+            name=self.run_name,
+            group=self.group,
+            job_type=self.job_type,
+            tags=sorted(set(t for t in self.tags if t)),
+            config=self.config,
+            dir=self.log_dir,
+            save_code=False,
+        )
+        entity = os.environ.get('WANDB_ENTITY') or self.wandb_cfg.get('entity')
+        attempts = []
+        if requested_mode == 'online':
+            if entity:
+                attempts.append(dict(base, entity=entity, mode='online'))
+            attempts.append(dict(base, mode='online'))  # default entity of the API key
+        attempts.append(dict(base, mode='offline'))
+
+        for kwargs in attempts:
+            try:
+                self.current_run = wandb.init(**kwargs)
+                self.mode = kwargs['mode']
+                self.initialized = True
+                break
+            except Exception as exc:
+                print(f"⚠ wandb.init failed (mode={kwargs['mode']}, entity={kwargs.get('entity')}): {exc}")
+                try:
+                    wandb.finish()
+                except Exception:
+                    pass
+
+        if not self.initialized:
+            print("⚠ W&B disabled for this run")
+            return
+
+        try:
+            wandb.define_metric('global_epoch')
+            for prefix in ('train/*', 'val/*', 'optimizer/*', 'fold*'):
+                wandb.define_metric(prefix, step_metric='global_epoch')
+        except Exception:
+            pass
+
+        url = getattr(self.current_run, 'url', None)
+        print(f"✓ W&B run '{self.run_name}' ({self.mode})" + (f": {url}" if url else ''))
+        if model is not None:
+            self.log_metrics({'model/total_params': sum(p.numel() for p in model.parameters())})
+
+    def finish(self) -> None:
+        if self.initialized:
+            try:
+                wandb.finish()
+            except Exception as exc:
+                print(f"⚠ wandb.finish failed: {exc}")
+            self.initialized = False
+            print("✓ W&B run finished")
+
+    # ── logging helpers (all exception-safe) ─────────────────────
+    def _safe_log(self, payload: Dict[str, Any]) -> None:
         if not self.initialized:
             return
-        
-        wandb.log(metrics, step=step, commit=commit)
-    
+        try:
+            wandb.log(payload)
+        except Exception as exc:
+            print(f"⚠ wandb.log failed: {exc}")
+
+    def log_metrics(self, metrics: Dict[str, Any], step: Optional[int] = None, commit: bool = True) -> None:
+        # `step` is intentionally ignored: explicit W&B steps must be monotonic and
+        # mixing them across folds silently drops data. Curves use global_epoch.
+        self._safe_log(dict(metrics))
+
     def log_epoch_metrics(
         self,
         epoch: int,
@@ -164,21 +188,11 @@ class WandBLogger:
         val_auc: float,
         lr: float,
         additional_metrics: Optional[Dict] = None,
-    ):
-        """
-        Log epoch-level training metrics.
-        
-        Args:
-            epoch: Current epoch number.
-            train_loss: Training loss.
-            train_acc: Training accuracy.
-            val_loss: Validation loss.
-            val_acc: Validation accuracy.
-            val_auc: Validation AUC.
-            lr: Learning rate.
-            additional_metrics: Additional metrics to log.
-        """
+        fold: Optional[int] = None,
+        global_epoch: Optional[int] = None,
+    ) -> None:
         metrics = {
+            'global_epoch': global_epoch if global_epoch is not None else epoch,
             'epoch': epoch,
             'train/loss': train_loss,
             'train/accuracy': train_acc,
@@ -187,310 +201,83 @@ class WandBLogger:
             'val/auc': val_auc,
             'optimizer/lr': lr,
         }
-        
+        if fold is not None:
+            metrics['fold'] = fold
+            metrics[f'fold{fold}/train_loss'] = train_loss
+            metrics[f'fold{fold}/val_loss'] = val_loss
+            metrics[f'fold{fold}/val_accuracy'] = val_acc
+            metrics[f'fold{fold}/val_auc'] = val_auc
         if additional_metrics:
-            metrics.update(additional_metrics)
-        
-        self.log_metrics(metrics, step=epoch)
-    
-    def log_model_architecture(
-        self,
-        model: nn.Module,
-        model_name: str = "model",
-    ):
-        """
-        Log model architecture as text.
-        
-        Args:
-            model: PyTorch model.
-            model_name: Name for the model.
-        """
+            metrics.update({k: v for k, v in additional_metrics.items() if isinstance(v, (int, float, np.floating, np.integer))})
+        self._safe_log(metrics)
+
+    def log_fold_result(self, fold: int, row: Dict[str, Any], plot_paths: Optional[List[str]] = None) -> None:
+        payload = {f'test_fold/{k}': v for k, v in row.items() if isinstance(v, (int, float, np.floating, np.integer))}
+        payload['fold'] = fold
+        if self.wandb_cfg.get('log_images', True) and plot_paths:
+            for p in plot_paths:
+                if p and os.path.exists(p):
+                    try:
+                        payload[f'plots/fold{fold}/{os.path.splitext(os.path.basename(p))[0]}'] = wandb.Image(p)
+                    except Exception:
+                        pass
+        self._safe_log(payload)
+
+    def log_summary(self, summary: Dict[str, Any], fold_rows: Optional[List[Dict]] = None) -> None:
         if not self.initialized:
             return
-        
-        # Log model structure
-        model_str = str(model)
-        wandb.log({f"{model_name}/architecture": wandb.Html(f"<pre>{model_str}</pre>")})
-        
-        # Count parameters
-        total_params = sum(p.numel() for p in model.parameters())
-        trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-        
-        wandb.log({
-            f"{model_name}/total_params": total_params,
-            f"{model_name}/trainable_params": trainable_params,
-        })
-    
-    def log_weights_and_biases(
-        self,
-        model: nn.Module,
-        epoch: int,
-        log_interval: int = 5,
-    ):
-        """
-        Log model weights and biases as histograms.
-        
-        Args:
-            model: PyTorch model.
-            epoch: Current epoch.
-            log_interval: Log every N epochs.
-        """
-        if not self.initialized:
-            return
-        
-        if epoch % log_interval != 0:
-            return
-        
-        # Log weights and biases for each layer
-        for name, param in model.named_parameters():
-            if param.dim() > 1:
-                # Log weight histograms
-                weights_np = param.detach().cpu().numpy()
-                if not np.isnan(weights_np).any():
-                    wandb.log({
-                        f"weights/{name}": wandb.Histogram(weights_np),
-                    }, step=epoch)
-                
-                # Log gradient histograms if available
-                if param.grad is not None:
-                    grad_np = param.grad.detach().cpu().numpy()
-                    if not np.isnan(grad_np).any() and not np.isinf(grad_np).any():
-                        wandb.log({
-                            f"gradients/{name}": wandb.Histogram(grad_np),
-                        }, step=epoch)
-            
-            elif param.dim() == 1:
-                # Log biases
-                biases_np = param.detach().cpu().numpy()
-                if not np.isnan(biases_np).any():
-                    wandb.log({
-                        f"biases/{name}": wandb.Histogram(biases_np),
-                    }, step=epoch)
-    
-    def log_confusion_matrix(
-        self,
-        confusion_matrix: np.ndarray,
-        class_names: List[str],
-        epoch: int,
-        title: str = "Confusion Matrix",
-    ):
-        """
-        Log confusion matrix as heatmap.
-        
-        Args:
-            confusion_matrix: NxN confusion matrix.
-            class_names: List of class names.
-            epoch: Current epoch.
-            title: Plot title.
-        """
-        if not self.initialized:
-            return
-        
         try:
-            import matplotlib.pyplot as plt
-            import seaborn as sns
-            
-            fig, ax = plt.subplots(figsize=(8, 6))
-            sns.heatmap(
-                confusion_matrix,
-                annot=True,
-                fmt='d',
-                cmap='Blues',
-                xticklabels=class_names,
-                yticklabels=class_names,
-                ax=ax,
-            )
-            ax.set_title(title)
-            ax.set_xlabel('Predicted')
-            ax.set_ylabel('True')
-            
-            wandb.log({
-                "metrics/confusion_matrix": wandb.Image(fig),
-            }, step=epoch)
-            
-            plt.close(fig)
-        except Exception as e:
-            print(f"Warning: Could not log confusion matrix: {e}")
-    
-    def log_roc_curve(
-        self,
-        fpr: np.ndarray,
-        tpr: np.ndarray,
-        auc: float,
-        epoch: int,
-        title: str = "ROC Curve",
-    ):
-        """
-        Log ROC curve.
-        
-        Args:
-            fpr: False positive rates.
-            tpr: True positive rates.
-            auc: Area under curve.
-            epoch: Current epoch.
-            title: Plot title.
-        """
+            for k, v in summary.items():
+                if isinstance(v, (int, float, str, np.floating, np.integer)):
+                    self.current_run.summary[f'summary/{k}'] = v
+            if fold_rows:
+                cols = sorted({k for r in fold_rows for k in r.keys()})
+                table = wandb.Table(columns=cols, data=[[r.get(c) for c in cols] for r in fold_rows])
+                wandb.log({'fold_results': table})
+        except Exception as exc:
+            print(f"⚠ W&B summary logging failed: {exc}")
+
+    def log_files(self, paths: List[str], base_path: Optional[str] = None) -> None:
         if not self.initialized:
             return
-        
+        for p in paths:
+            if p and os.path.exists(p):
+                try:
+                    wandb.save(p, base_path=base_path or os.path.dirname(p), policy='now')
+                except Exception as exc:
+                    print(f"⚠ wandb.save failed for {p}: {exc}")
+
+    def log_weights_and_biases(self, model: nn.Module, epoch: int, log_interval: int = 5,
+                               global_epoch: Optional[int] = None) -> None:
+        """Histogram of parameters (and gradients) every `log_interval` epochs."""
+        if not self.initialized or epoch % log_interval != 0:
+            return
+        payload: Dict[str, Any] = {'global_epoch': global_epoch if global_epoch is not None else epoch}
         try:
-            import matplotlib.pyplot as plt
-            
-            fig, ax = plt.subplots(figsize=(6, 6))
-            ax.plot(fpr, tpr, label=f'AUC = {auc:.3f}', linewidth=2)
-            ax.plot([0, 1], [0, 1], 'k--', linewidth=1)
-            ax.set_xlabel('False Positive Rate')
-            ax.set_ylabel('True Positive Rate')
-            ax.set_title(title)
-            ax.legend(loc='lower right')
-            ax.grid(True, alpha=0.3)
-            
-            wandb.log({
-                "metrics/roc_curve": wandb.Image(fig),
-            }, step=epoch)
-            
-            plt.close(fig)
-        except Exception as e:
-            print(f"Warning: Could not log ROC curve: {e}")
-    
-    def log_model_checkpoint(
-        self,
-        model: nn.Module,
-        optimizer: Optional[torch.optim.Optimizer],
-        epoch: int,
-        metrics: Dict[str, float],
-        save_dir: str = "checkpoints",
-    ):
-        """
-        Save and log model checkpoint.
-        
-        Args:
-            model: PyTorch model.
-            optimizer: Optimizer.
-            epoch: Current epoch.
-            metrics: Metrics to include in checkpoint name.
-            save_dir: Directory for checkpoints.
-        """
-        if not self.initialized:
+            for name, param in model.named_parameters():
+                if not param.requires_grad:
+                    continue
+                values = param.detach().float().cpu().numpy()
+                if not np.isfinite(values).all():
+                    continue
+                kind = 'weights' if param.dim() > 1 else 'biases'
+                payload[f'{kind}/{name}'] = wandb.Histogram(values)
+                if param.grad is not None and self.wandb_cfg.get('log_gradients', False):
+                    g = param.grad.detach().float().cpu().numpy()
+                    if np.isfinite(g).all():
+                        payload[f'gradients/{name}'] = wandb.Histogram(g)
+        except Exception as exc:
+            print(f"⚠ weight histogram logging failed: {exc}")
             return
-        
-        if not self.wandb_cfg.get('log_model', True):
-            return
-        
-        os.makedirs(save_dir, exist_ok=True)
-        
-        # Create checkpoint
-        checkpoint = {
-            'epoch': epoch,
-            'model_state_dict': model.state_dict(),
-            'optimizer_state_dict': optimizer.state_dict() if optimizer else None,
-            'metrics': metrics,
-            'config': self.config,
-        }
-        
-        # Save checkpoint
-        acc = metrics.get('val_acc', metrics.get('accuracy', 0))
-        checkpoint_path = os.path.join(save_dir, f"checkpoint_epoch{epoch}_acc{acc:.4f}.pth")
-        torch.save(checkpoint, checkpoint_path)
-        
-        # Log to W&B
-        wandb.save(checkpoint_path, base_path=save_dir)
-    
-    def log_images(
-        self,
-        images: torch.Tensor,
-        predictions: np.ndarray,
-        labels: np.ndarray,
-        epoch: int,
-        num_images: int = 8,
-        title: str = "Sample Predictions",
-    ):
-        """
-        Log sample images with predictions.
-        
-        Args:
-            images: Image tensor (B, C, H, W).
-            predictions: Predicted labels.
-            labels: True labels.
-            epoch: Current epoch.
-            num_images: Number of images to log.
-            title: Plot title.
-        """
-        if not self.initialized:
-            return
-        
-        if not self.wandb_cfg.get('log_images', True):
-            return
-        
-        try:
-            import matplotlib.pyplot as plt
-            
-            images = images[:num_images].cpu()
-            predictions = predictions[:num_images]
-            labels = labels[:num_images]
-            
-            # Denormalize images
-            mean = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
-            std = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
-            images = images * std + mean
-            images = torch.clamp(images, 0, 1)
-            
-            fig, axes = plt.subplots(2, num_images // 2, figsize=(12, 6))
-            
-            for i, ax in enumerate(axes.flat):
-                if i >= num_images:
-                    break
-                
-                img = images[i].permute(1, 2, 0).numpy()
-                pred = predictions[i]
-                label = labels[i]
-                
-                ax.imshow(img)
-                color = 'green' if pred == label else 'red'
-                ax.set_title(f'P: {pred} | T: {label}', color=color)
-                ax.axis('off')
-            
-            plt.suptitle(title)
-            plt.tight_layout()
-            
-            wandb.log({
-                "samples/images": wandb.Image(fig),
-            }, step=epoch)
-            
-            plt.close(fig)
-        except Exception as e:
-            print(f"Warning: Could not log images: {e}")
-    
-    def finish(self):
-        """Finish W&B run."""
-        if self.initialized:
-            wandb.finish()
-            self.initialized = False
-            print("✓ W&B run finished")
+        self._safe_log(payload)
+
+    # Backwards-compatible no-ops / thin wrappers used by legacy scripts
+    def log_model_architecture(self, model: nn.Module, model_name: str = "model") -> None:
+        self.log_metrics({f"{model_name}/total_params": sum(p.numel() for p in model.parameters())})
+
+    def log_model_checkpoint(self, model, optimizer, epoch, metrics, save_dir="checkpoints") -> None:
+        pass  # checkpoints stay on disk; uploading 25+ x 5 multi-GB files would exhaust W&B storage
 
 
-# ─────────────────────────────────────────────
-# Convenience Functions
-# ─────────────────────────────────────────────
-
-def get_wandb_logger(
-    config: Dict,
-    model_name: str = "model",
-    run_name: Optional[str] = None,
-) -> WandBLogger:
-    """
-    Get W&B logger with standard configuration.
-    
-    Args:
-        config: Experiment configuration.
-        model_name: Model name for logging.
-        run_name: Custom run name.
-    
-    Returns:
-        Initialized WandBLogger.
-    """
-    logger = WandBLogger(
-        config=config,
-        run_name=run_name,
-    )
-    return logger
+def get_wandb_logger(config: Dict, model_name: str = "model", run_name: Optional[str] = None) -> WandBLogger:
+    return WandBLogger(config=config, run_name=run_name)

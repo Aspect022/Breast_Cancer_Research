@@ -95,8 +95,8 @@ class ConvNeXtWrapper(nn.Module):
             )
             print(f"✅ Loaded ConvNeXt-{variant.upper()}")
         except Exception as e:
-            print(f"⚠️  Warning: Could not load pretrained ConvNeXt-{variant}: {e}")
-            print("  Creating model without pretrained weights...")
+            if pretrained:
+                raise RuntimeError(f"Could not load pretrained ConvNeXt-{variant} weights: {e}") from e
             self.backbone = timm.create_model(
                 config['model_name'],
                 pretrained=False,

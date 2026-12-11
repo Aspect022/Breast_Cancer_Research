@@ -408,6 +408,20 @@ def run_model(model_key: str, cfg: Dict, device: torch.device, synthetic: bool) 
     print(f"\n=== {display_name} ===")
     print(f"Samples: {len(y)} | Genes: {x.shape[1]} | Positives: {int(y.sum())} | Output: {output_dir}")
 
+    wandb_logger = None
+    if cfg.get("output", {}).get("wandb_enabled", False) and not synthetic:
+        from src.utils.wandb_logger import WandBLogger
+
+        wandb_logger = WandBLogger(
+            project=cfg["output"].get("wandb_project", "breast-cancer-genomics"),
+            config={"model_key": model_key, "samples": int(len(y)), "genes": int(x.shape[1]),
+                    **{k: v for k, v in model_cfg.items() if isinstance(v, (int, float, str, bool, list))}},
+            run_name=f"{suffix}-{display_name}",
+            group=f"{suffix}-genomics",
+            tags=[suffix, "genomics", model_key],
+        )
+        wandb_logger.init()
+
     start = time.time()
     fold_rows = []
     for fold_idx, (train_idx, val_idx) in enumerate(folds):
@@ -426,6 +440,8 @@ def run_model(model_key: str, cfg: Dict, device: torch.device, synthetic: bool) 
             f"Test Acc: {row['Test_accuracy']:.4f} | "
             f"FNR: {row['Test_fnr']:.4f}"
         )
+        if wandb_logger is not None:
+            wandb_logger.log_fold_result(fold_idx + 1, row)
 
     total_time = time.time() - start
     fold_df = pd.DataFrame(fold_rows)
@@ -437,6 +453,9 @@ def run_model(model_key: str, cfg: Dict, device: torch.device, synthetic: bool) 
     summary_path = os.path.join(output_dir, f"{display_name}_summary.csv")
     pd.DataFrame([agg]).to_csv(summary_path, index=False)
     print(f"  Saved: {summary_path}")
+    if wandb_logger is not None:
+        wandb_logger.log_summary(agg, fold_rows)
+        wandb_logger.finish()
     return agg
 
 

@@ -10,3 +10,15 @@ __pycache__/
 nohup.out
 .DS_Store
 outputs/*/checkpoints/
+
+# Run artefacts
+logs/
+wandb/
+wandb_logs/
+outputs/_smoke/
+outputs_genomics/*/best_model_*.pth
+
+# Secrets
+.wandb_key
+.env
+kaggle.json
