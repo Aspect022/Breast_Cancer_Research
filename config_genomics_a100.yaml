@@ -219,7 +219,7 @@ output:
   save_csv: true
   save_checkpoints: true
   wandb_enabled: true
-  wandb_project: "breast-cancer-genomics-a100"
+  wandb_project: "Breast-Cancer-Research-New"  # same project as the image runs
 
 gpu:
   target: "a100"

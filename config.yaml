@@ -554,7 +554,7 @@ output:
   save_csv: true  # Per-fold and summary CSVs
   keep_checkpoints: false  # delete fold checkpoints after a model finishes (teachers of ensemble_distillation are always kept)
   wandb_enabled: true  # Enable Weights & Biases tracking
-  wandb_project: "breast-cancer-multidataset-2026"  # one run per dataset/task/model, grouped by dataset-task
+  wandb_project: "Breast-Cancer-Research-New"  # one run per dataset/task/model, grouped by dataset-task
 
 # ── A100 GPU Optimizations ─────────────────────────────────────
 gpu:

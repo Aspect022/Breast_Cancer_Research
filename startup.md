@@ -100,7 +100,7 @@ data/geo_tnbc/processed/prep_report.json        cohort counts, removed duplicate
 logs/pipeline_<time>.log, logs/<dataset>_<task>.log
 ```
 
-W&B: project `breast-cancer-multidataset-2026`, one run per dataset/task/model, grouped by
+W&B: project `Breast-Cancer-Research-New` (images + genomics), one run per dataset/task/model, grouped by
 `<dataset>-<task>`; curves vs `global_epoch`, per-fold test metrics, plots, and a `fold_results` table.
 
 ## 7. Disk
