@@ -856,13 +856,29 @@ def aggregate_folds(fold_rows: List[Dict], display_name, paradigm_type, task, da
 
 
 def update_comparison(results_root: str, agg: Dict[str, Any]) -> str:
-    """Upsert this model's aggregate row into <results_root>/comparison.csv."""
+    """Rebuild <results_root>/comparison.csv from every model's summary.json.
+
+    Rebuilding (instead of read-modify-write) makes it safe when several
+    processes / GPUs train different models of the same dataset-task at once:
+    whoever writes last includes every model finished so far, and the write is
+    atomic (temp file + os.replace), so a reader never sees a half file.
+    """
+    import glob as _glob
+    rows = {}
+    for f in sorted(_glob.glob(os.path.join(results_root, '*', 'summary.json'))):
+        try:
+            with open(f, 'r', encoding='utf-8') as fh:
+                row = json.load(fh)
+            rows[row.get('Model', os.path.basename(os.path.dirname(f)))] = row
+        except Exception as exc:  # a summary being written right now
+            print(f"    ⚠ skipped {f} while rebuilding comparison.csv: {exc}")
+    rows[agg['Model']] = agg
+    order = {MODEL_DISPLAY.get(k, k): i for i, k in enumerate(MODEL_ORDER)}
+    df = pd.DataFrame(sorted(rows.values(), key=lambda r: order.get(r.get('Model'), 999)))
     path = os.path.join(results_root, 'comparison.csv')
-    df = pd.read_csv(path) if os.path.exists(path) else pd.DataFrame()
-    if len(df) and 'Model' in df.columns:
-        df = df[df['Model'] != agg['Model']]
-    df = pd.concat([df, pd.DataFrame([agg])], ignore_index=True)
-    df.to_csv(path, index=False)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    df.to_csv(tmp, index=False)
+    os.replace(tmp, path)
     return path
 
 
