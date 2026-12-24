@@ -255,7 +255,10 @@ models:
     warmup_epochs: 3  # ⭐ Warmup for stability
 
   # TBCA CNN FeatureMap Quantum
-  triple_branch_fusion_cnn_featuremap_quantum:
+  # PROPOSED MODEL (paper: TBCA-CNN-FM-Quantum). The YAML anchor &tbca_cnnfm is
+  # reused by its classical controls and the circuit-size ablation below so all
+  # of them share EXACTLY the same training recipe.
+  triple_branch_fusion_cnn_featuremap_quantum: &tbca_cnnfm
     enabled: true
     batch_size: 10
     lr: 5.0e-5  # ⭐ Raised from 1e-5
@@ -274,6 +277,36 @@ models:
     quantum_entanglement: "cyclic"
     quantum_feature_map_mode: "cnn"
     warmup_epochs: 3
+
+  # ── Reviewer controls for the quantum core (R1 #1, R3 #4) ────────────────
+  # Identical to the proposed model except for the 8-d core between the
+  # compress and expand layers of the feature-map block:
+  #   mlp    : Linear(8,h)-Tanh-Linear(h,8)-Tanh, h chosen to match the 48
+  #            trainable angles of the 8-qubit/2-layer U3 circuit (h=2 -> 42 params)
+  #   lowdim : no core at all -> plain low-dimensional residual projection
+  triple_branch_fusion_cnn_featuremap_mlp:
+    <<: *tbca_cnnfm
+  triple_branch_fusion_cnn_featuremap_lowdim:
+    <<: *tbca_cnnfm
+
+  # ── Circuit-size ablation (R1 minor: "8 qubits / 2 layers not justified") ─
+  # Run on BreakHis binary (full profile). The 8q/2L point is the proposed model.
+  triple_branch_fusion_cnn_featuremap_quantum_q4:
+    <<: *tbca_cnnfm
+    quantum_n_qubits: 4
+    quantum_n_layers: 2
+  triple_branch_fusion_cnn_featuremap_quantum_q12:
+    <<: *tbca_cnnfm
+    quantum_n_qubits: 12
+    quantum_n_layers: 2
+  triple_branch_fusion_cnn_featuremap_quantum_l1:
+    <<: *tbca_cnnfm
+    quantum_n_qubits: 8
+    quantum_n_layers: 1
+  triple_branch_fusion_cnn_featuremap_quantum_l3:
+    <<: *tbca_cnnfm
+    quantum_n_qubits: 8
+    quantum_n_layers: 3
 
   # TBCA ViT FeatureMap Quantum
   triple_branch_fusion_vit_featuremap_quantum:
@@ -545,6 +578,20 @@ quantum_ablation:
     - 1
     - 2
     - 3
+
+# ── Post-training analyses (reviewer requests) ────────────────
+# All run on the trained fold model and the fixed held-out test set; any
+# failure is logged and skipped, never stops training.
+analysis:
+  flops: true                     # GFLOPs/image (torch.utils.flop_counter) -> comparison.csv
+  gradcam: true                   # Grad-CAM (per backbone branch for fusion models) + saliency
+  gradcam_folds: [1]              # which folds get the figure (same test images for every model)
+  gradcam_per_class: 4            # images per class in the figure
+  quantum_probes: true            # feature-map block switched off + circuit-angle noise at test time
+  quantum_noise_sigmas: [0.05, 0.1, 0.3]   # radians added to every variational angle
+  save_core_features: true        # 8-d core outputs on the test set (fold 1) + PCA plot
+  stats_references:               # reference model(s) for the significance tests
+    - "TBCA-CNN-FeatureMap-Quantum"
 
 # ── Output ──────────────────────────────────────────────────────
 output:

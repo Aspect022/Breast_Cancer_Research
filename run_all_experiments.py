@@ -114,6 +114,20 @@ def main():
         collect_results(output_dir)
 
     out = collect_results(output_dir)
+    # Re-run the significance analysis for every dataset/task (also covers a
+    # run_pipeline subprocess that died before its own end-of-run analysis).
+    try:
+        sys.path.insert(0, os.path.join(ROOT, 'scripts'))
+        from statistical_analysis import analyse
+        refs = (cfg.get('analysis') or {}).get('stats_references')
+        for d in sorted(glob.glob(os.path.join(output_dir, '*'))):
+            if os.path.isdir(d) and not os.path.basename(d).startswith('_'):
+                try:
+                    analyse(d, refs)
+                except Exception as exc:
+                    print(f"⚠ statistics failed for {d}: {exc}")
+    except Exception as exc:
+        print(f"⚠ statistical analysis unavailable: {exc}")
     print(f"\n{'=' * 78}\nALL EXPERIMENTS DONE in {(time.time() - t0) / 3600:.1f} h")
     for row in summary:
         print(f"  {row['experiment']:<22} {row['status']}  {row.get('hours', '')}")

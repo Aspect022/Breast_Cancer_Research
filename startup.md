@@ -77,11 +77,18 @@ Full zoo (BreakHis binary): EfficientNet-B3/B5, CNN+ViT-Hybrid, ViT-Tiny, Swin-T
 ConvNeXt-T/S, DeiT-T/S/B, DualBranch-Fusion, QENN (RY, RY+RZ, U3, RX+RY+RZ),
 Quantum-Enhanced-Fusion, CB-QCCF (+ConvEff, +SwinConv), MSQ-Fusion, Ensemble-Distillation,
 TripleBranch-Fusion, TBCA-Quantum-Fusion, TBCA-Quantum-Bottleneck, TBCA-CNN-FeatureMap-Quantum,
-TBCA-ViT-FeatureMap-Quantum, **TBCA-Quantum-Stem**, **TBCA-Quantum-Complete** (31 models).
+TBCA-ViT-FeatureMap-Quantum, **TBCA-Quantum-Stem**, **TBCA-Quantum-Complete**, the 2 classical controls and 4 circuit-size ablations (37 models).
 
 Core set (all other datasets): EfficientNet-B3/B5, Swin-S, ConvNeXt-S, DeiT-S, CNN+ViT-Hybrid,
 QENN-U3, DualBranch-Fusion, Quantum-Enhanced-Fusion, TripleBranch-Fusion, TBCA-Quantum-Fusion,
-TBCA-Quantum-Bottleneck, TBCA-Quantum-Stem, TBCA-Quantum-Complete (14 models).
+TBCA-Quantum-Bottleneck, TBCA-Quantum-Stem, TBCA-Quantum-Complete, TBCA-CNN-FeatureMap-Quantum
++ its MLP / LowDimProj controls (17 models).
+
+**Reviewer controls (CVIP-2026):** `TBCA-CNN-FeatureMap-MLP` (8-qubit circuit replaced by a
+parameter-matched MLP, 42 vs 48 params, same bounded output) and `TBCA-CNN-FeatureMap-LowDimProj`
+(no core — plain 8-d residual projection). Everything else is identical to the proposed
+`TBCA-CNN-FeatureMap-Quantum`. These three + classical `TripleBranch-Fusion` run **first** on every dataset.
+Circuit-size ablation (BreakHis binary only): `TBCA-CNN-FM-Quantum-4q2L / 12q2L / 8q1L / 8q3L`.
 
 **New: TBCA-Quantum-Stem** — a quanvolution-style quantum layer runs on the image *before* it is
 split into the Swin / ConvNeXt / EfficientNet branches: 16×16 patches → 8-qubit angle encoding →
@@ -94,8 +101,8 @@ split into the Swin / ConvNeXt / EfficientNet branches: 16×16 patches → 8-qub
 |---|---|
 | setup + downloads | 1–2 h |
 | genomics | < 1 h |
-| BreakHis binary, full zoo (31 models × 5 folds) | ~3.5 days |
-| 9 further dataset/task runs, core set | ~8–10 days |
+| BreakHis binary, full zoo (37 models × 5 folds) | ~4.5 days (reviewer comparison set lands in the first ~12 h) |
+| 9 further dataset/task runs, core set (17 models) | ~10–13 days |
 
 Early stopping usually shortens this. Order of `experiments.yaml` puts the most important results first.
 
@@ -103,6 +110,12 @@ Early stopping usually shortens this. Order of `experiments.yaml` puts the most 
 
 ```
 outputs/ALL_RESULTS.csv                         every dataset/task/model, mean ± std over folds
+outputs/<dataset>_<task>/stats/STATS_SUMMARY.md 95% CIs, paired t / Wilcoxon (folds), McNemar + patient
+                                                bootstrap (held-out test images), efficiency + magnification tables
+outputs/<dataset>_<task>/<Model>/*_gradcam.png  Grad-CAM per backbone branch + saliency (fold 1, same images for all models)
+outputs/<dataset>_<task>/<Model>/*_reliability.png   calibration curve per fold (ECE/Brier in the CSVs)
+outputs/<dataset>_<task>/<Model>/*_core_features.png 8-d quantum/MLP core outputs (PCA + per-class means)
+outputs/<dataset>_<task>/<Model>/test_predictions_fold*.csv  per-image probabilities (used by the stats)
 outputs/<dataset>_<task>/comparison.csv         per dataset/task
 outputs/<dataset>_<task>/<Model>/               per-fold CSV/JSON, ROC, confusion matrix, curves
 outputs_genomics/comparison_geo_tnbc.csv        genomics
@@ -112,6 +125,12 @@ logs/pipeline_<time>.log, logs/<dataset>_<task>.log
 
 W&B: project `Breast-Cancer-Research-New` (images + genomics), one run per dataset/task/model, grouped by
 `<dataset>-<task>`; curves vs `global_epoch`, per-fold test metrics, plots, and a `fold_results` table.
+
+Extra columns in `comparison.csv`: `GFLOPs`, `Mean_Sec_Per_Epoch`, `Mean_ECE`, `Mean_Brier`,
+`Mean_Acc_40X … 400X` (BreakHis), `Mean_PatientAcc` / `Mean_PatientRecRate` (datasets with several
+images per patient), `Mean_Acc_BlockOff` (feature-map block switched off at test time),
+`Mean_Acc_QNoise{0.05,0.1,0.3}` (noise in radians on every circuit angle), `Mean_BranchW_*` (TBCA branch weights).
+Re-run the statistics any time: `python scripts/statistical_analysis.py --all outputs`.
 
 ## 7. Disk
 

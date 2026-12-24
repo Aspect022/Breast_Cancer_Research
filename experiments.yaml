@@ -16,6 +16,11 @@
 model_sets:
   full: all            # every enabled model in config.yaml
   core:
+    # proposed model + its classical controls first (reviewer R1 #1 / R3 #4)
+    - triple_branch_fusion
+    - triple_branch_fusion_cnn_featuremap_quantum
+    - triple_branch_fusion_cnn_featuremap_mlp
+    - triple_branch_fusion_cnn_featuremap_lowdim
     - efficientnet
     - efficientnet_b5
     - swin_small
@@ -25,7 +30,6 @@ model_sets:
     - qenn_u3
     - dual_branch_fusion
     - quantum_enhanced_fusion
-    - triple_branch_fusion
     - triple_branch_fusion_quantum
     - triple_branch_fusion_bottleneck
     - triple_branch_fusion_quantum_stem

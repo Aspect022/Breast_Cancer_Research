@@ -68,6 +68,11 @@ from src.utils.metrics import (
     count_attention_params, count_quantum_params, save_epoch_log,
 )
 from src.utils.wandb_logger import WandBLogger
+from src.utils.eval_extras import (
+    expected_calibration_error, brier_score, plot_reliability, magnification_metrics,
+    patient_level_metrics, save_predictions, count_gflops,
+)
+from src.utils import explain
 
 
 # ─────────────────────────────────────────────
@@ -85,6 +90,12 @@ def load_config(config_path="config.yaml"):
 
 # Canonical run order. Teachers of ensemble_distillation must run before it.
 MODEL_ORDER = [
+    # Reviewer-critical comparison first (results land within the first day):
+    # classical TBCA, the proposed quantum model and its two classical controls.
+    'triple_branch_fusion',
+    'triple_branch_fusion_cnn_featuremap_quantum',
+    'triple_branch_fusion_cnn_featuremap_mlp',       # control: parameter-matched MLP core
+    'triple_branch_fusion_cnn_featuremap_lowdim',    # control: plain 8-d residual projection
     # Baseline CNNs
     'efficientnet', 'efficientnet_b5',
     # Transformers
@@ -102,13 +113,16 @@ MODEL_ORDER = [
     'multi_scale_quantum_fusion',
     'ensemble_distillation',
     # TBCA family
-    'triple_branch_fusion',
     'triple_branch_fusion_quantum',
     'triple_branch_fusion_bottleneck',
-    'triple_branch_fusion_cnn_featuremap_quantum',
     'triple_branch_fusion_vit_featuremap_quantum',
-    'triple_branch_fusion_quantum_stem',        # NEW: quantum before the triple split
-    'triple_branch_fusion_quantum_complete',    # NEW: stem + bottleneck + fusion quantum
+    'triple_branch_fusion_quantum_stem',        # quantum before the triple split
+    'triple_branch_fusion_quantum_complete',    # stem + bottleneck + fusion quantum
+    # Circuit-size ablation of the proposed model (qubits x layers)
+    'triple_branch_fusion_cnn_featuremap_quantum_q4',
+    'triple_branch_fusion_cnn_featuremap_quantum_q12',
+    'triple_branch_fusion_cnn_featuremap_quantum_l1',
+    'triple_branch_fusion_cnn_featuremap_quantum_l3',
     # Legacy
     'quantum', 'spiking',
 ]
@@ -131,6 +145,12 @@ MODEL_DISPLAY = {
     'triple_branch_fusion_quantum': 'TBCA-Quantum-Fusion',
     'triple_branch_fusion_bottleneck': 'TBCA-Quantum-Bottleneck',
     'triple_branch_fusion_cnn_featuremap_quantum': 'TBCA-CNN-FeatureMap-Quantum',
+    'triple_branch_fusion_cnn_featuremap_mlp': 'TBCA-CNN-FeatureMap-MLP',
+    'triple_branch_fusion_cnn_featuremap_lowdim': 'TBCA-CNN-FeatureMap-LowDimProj',
+    'triple_branch_fusion_cnn_featuremap_quantum_q4': 'TBCA-CNN-FM-Quantum-4q2L',
+    'triple_branch_fusion_cnn_featuremap_quantum_q12': 'TBCA-CNN-FM-Quantum-12q2L',
+    'triple_branch_fusion_cnn_featuremap_quantum_l1': 'TBCA-CNN-FM-Quantum-8q1L',
+    'triple_branch_fusion_cnn_featuremap_quantum_l3': 'TBCA-CNN-FM-Quantum-8q3L',
     'triple_branch_fusion_vit_featuremap_quantum': 'TBCA-ViT-FeatureMap-Quantum',
     'triple_branch_fusion_quantum_stem': 'TBCA-Quantum-Stem',
     'triple_branch_fusion_quantum_complete': 'TBCA-Quantum-Complete',
@@ -186,6 +206,19 @@ def _tbca_kwargs(model_cfg: Dict[str, Any]) -> Dict[str, Any]:
         quantum_rotation_config=model_cfg.get('quantum_rotation_config', 'ry_only'),
         quantum_entanglement=model_cfg.get('quantum_entanglement', 'cyclic'),
     )
+
+
+# CNN-feature-map TBCA family: key -> (core, default qubits, default layers).
+# All share the proposed architecture; only the 8-d core / circuit size differs.
+CNN_FM_VARIANTS = {
+    'triple_branch_fusion_cnn_featuremap_quantum': ('quantum', 8, 2),
+    'triple_branch_fusion_cnn_featuremap_mlp': ('mlp', 8, 2),
+    'triple_branch_fusion_cnn_featuremap_lowdim': ('identity', 8, 2),
+    'triple_branch_fusion_cnn_featuremap_quantum_q4': ('quantum', 4, 2),
+    'triple_branch_fusion_cnn_featuremap_quantum_q12': ('quantum', 12, 2),
+    'triple_branch_fusion_cnn_featuremap_quantum_l1': ('quantum', 8, 1),
+    'triple_branch_fusion_cnn_featuremap_quantum_l3': ('quantum', 8, 3),
+}
 
 
 def build_model(model_name, num_classes, model_cfg):
@@ -326,11 +359,15 @@ def build_model(model_name, num_classes, model_cfg):
         model = get_triple_branch_fusion(num_classes=num_classes, use_quantum_bottleneck=True, **_tbca_kwargs(model_cfg))
         return model, display, 'fusion_quantum'
 
-    if model_name == 'triple_branch_fusion_cnn_featuremap_quantum':
+    if model_name in CNN_FM_VARIANTS:
+        core, n_q, n_l = CNN_FM_VARIANTS[model_name]
         kw = _tbca_kwargs(model_cfg)
         kw['quantum_rotation_config'] = model_cfg.get('quantum_rotation_config', 'u3')
-        model = get_triple_branch_fusion(num_classes=num_classes, quantum_feature_map_mode='cnn', **kw)
-        return model, display, 'fusion_quantum'
+        kw['quantum_n_qubits'] = model_cfg.get('quantum_n_qubits', n_q)
+        kw['quantum_n_layers'] = model_cfg.get('quantum_n_layers', n_l)
+        model = get_triple_branch_fusion(num_classes=num_classes, quantum_feature_map_mode='cnn',
+                                         feature_map_core=core, **kw)
+        return model, display, ('fusion_quantum' if core == 'quantum' else 'fusion')
 
     if model_name == 'triple_branch_fusion_vit_featuremap_quantum':
         kw = _tbca_kwargs(model_cfg)
@@ -451,6 +488,25 @@ def compute_loss_and_logits(model, images, labels, criterion, model_name):
 
     logits = model(images)
     return logits, criterion(logits, labels)
+
+
+def logits_fn(model, model_name):
+    """Plain image -> logits callable (deployment path; distillation = student only)."""
+    if model_name == 'ensemble_distillation':
+        return lambda x: model(x, return_ensemble=False)[0]
+    return model
+
+
+class LogitsOnly(nn.Module):
+    """Wrap a model so forward() returns only the deployment logits (timing / FLOPs)."""
+
+    def __init__(self, model, model_name):
+        super().__init__()
+        self.model = model
+        self._fn = logits_fn(model, model_name)
+
+    def forward(self, x):
+        return self._fn(x)
 
 
 def load_distillation_teachers(model, num_classes, fold_idx, results_root):
@@ -632,6 +688,7 @@ def train_fold(model, model_cfg, train_cfg, train_loader, val_loader, device, ou
         'best_epoch': best_epoch,
         'fold_time_s': time.time() - fold_start,
         'best_path': best_path,
+        'epochs_run': len(history['train_loss']),
         'convergence_epoch': get_convergence_epoch(history),
         'curves_path': curves,
     }
@@ -650,11 +707,98 @@ def evaluate_on_test(model, model_name, model_cfg, best_path, test_loader, devic
     plots = [
         plot_confusion_matrix(test_metrics['confusion_matrix'], class_names, output_dir, fold_name),
         plot_roc_curve(test_labels, test_probs, num_classes, class_names, output_dir, fold_name),
+        plot_reliability(test_labels, test_probs, output_dir, fold_name),
     ]
     if num_classes > 2:
         plots.append(plot_per_class_metrics(test_metrics, class_names, output_dir, fold_name))
     print_medical_metrics(test_metrics, class_names, num_classes)
-    return test_metrics, plots
+    return test_metrics, plots, test_labels, test_probs
+
+
+def _short_metrics(labels, probs, num_classes):
+    m = compute_metrics(labels, probs, num_classes)
+    return float(m['accuracy']), float(m['auc'])
+
+
+def run_test_analyses(model, model_name, model_cfg, cfg, test_loader, device, num_classes, class_names,
+                      display_name, output_dir, fold_idx, use_amp, test_labels, test_probs):
+    """Reviewer-requested analyses on the trained fold model. Never raises.
+
+    Returns (extra fold columns, extra plot paths).
+    """
+    a_cfg = cfg.get('analysis', {}) or {}
+    extras: Dict[str, Any] = {}
+    plots: List[str] = []
+    ds = test_loader.dataset
+    paths = list(ds.paths)
+    pids = list(ds.patient_ids) if getattr(ds, 'patient_ids', None) is not None else None
+    fold_name = f"{display_name}_fold{fold_idx + 1}"
+
+    def guarded(label, fn):
+        try:
+            fn()
+        except Exception as exc:
+            print(f"    ⚠ {label} failed: {exc}", flush=True)
+            if device.type == 'cuda':
+                torch.cuda.empty_cache()
+
+    # 1) calibration, per-magnification, patient level, per-image predictions
+    def _basic():
+        extras['Test_ECE'] = round(expected_calibration_error(test_labels, test_probs), 4)
+        extras['Test_Brier'] = round(brier_score(test_labels, test_probs), 4)
+        extras.update(magnification_metrics(paths, test_labels, test_probs, num_classes))
+        extras.update(patient_level_metrics(pids, test_labels, test_probs, num_classes))
+        save_predictions(paths, pids, test_labels, test_probs, output_dir, fold_idx)
+    guarded('calibration/sub-group metrics', _basic)
+
+    # 2) quantum / feature-map block probes
+    if a_cfg.get('quantum_probes', True):
+        criterion = build_criterion(model_name, model_cfg)
+
+        def _eval():
+            _, _, y, p = evaluate(model, test_loader, criterion, device, use_amp=use_amp, model_name=model_name)
+            return _short_metrics(y, p, num_classes)
+
+        def _probes():
+            block = explain.feature_map_block(model)
+            if block is not None:
+                extras['Diag_Core_Params'] = sum(p.numel() for p in block.quantum.parameters())
+                with explain.zero_feature_map_block(model):
+                    acc, auc = _eval()
+                extras['Test_Acc_BlockOff'] = round(acc, 4)
+                extras['Test_AUC_BlockOff'] = round(auc, 4)
+            if explain.quantum_circuits(model):
+                for sigma in a_cfg.get('quantum_noise_sigmas', [0.05, 0.1, 0.3]):
+                    with explain.perturb_quantum_angles(model, float(sigma), seed=fold_idx):
+                        acc, auc = _eval()
+                    extras[f'Test_Acc_QNoise{sigma}'] = round(acc, 4)
+                    extras[f'Test_AUC_QNoise{sigma}'] = round(auc, 4)
+            if block is not None and a_cfg.get('save_core_features', True) and fold_idx == 0:
+                data = explain.collect_core_features(model, test_loader, device)
+                if data is not None:
+                    np.savez_compressed(os.path.join(output_dir, f'{fold_name}_core_features.npz'), **data)
+                    pth = explain.plot_core_features(data, class_names, output_dir, fold_name, block.core_type)
+                    if pth:
+                        plots.append(pth)
+        guarded('quantum probes', _probes)
+
+    # 3) TBCA branch weights (learned contribution of Swin / ConvNeXt / third branch)
+    if hasattr(model, 'get_branch_weights'):
+        guarded('branch weights', lambda: extras.update(
+            {f'Diag_BranchW_{k}': round(v, 4) for k, v in model.get_branch_weights().items()}))
+
+    # 4) Grad-CAM + saliency on fixed, class-balanced test images
+    if a_cfg.get('gradcam', True) and (fold_idx + 1) in a_cfg.get('gradcam_folds', [1]):
+        def _cam():
+            pth = explain.run_gradcam_analysis(
+                model, ds, device, class_names, output_dir, fold_name,
+                n_per_class=int(a_cfg.get('gradcam_per_class', 4)),
+                forward_fn=logits_fn(model, model_name))
+            if pth:
+                plots.append(pth)
+                print(f"    ✓ Grad-CAM: {pth}")
+        guarded('Grad-CAM', _cam)
+    return extras, plots
 
 
 def get_paradigm_extras(model, paradigm_type, test_loader, device, model_cfg):
@@ -686,14 +830,16 @@ def get_paradigm_extras(model, paradigm_type, test_loader, device, model_cfg):
 # ─────────────────────────────────────────────
 
 def aggregate_folds(fold_rows: List[Dict], display_name, paradigm_type, task, dataset,
-                    total_params, model_cfg, total_time) -> Dict[str, Any]:
+                    total_params, model_cfg, total_time, gflops=float('nan')) -> Dict[str, Any]:
     fold_df = pd.DataFrame(fold_rows)
     agg = {'Dataset': dataset, 'Model': display_name, 'Paradigm': paradigm_type, 'Task': task,
-           'Folds': len(fold_rows), 'Total_Params': total_params}
+           'Folds': len(fold_rows), 'Total_Params': total_params, 'GFLOPs': gflops}
     agg['Mean_Best_Val_Acc'] = round(fold_df['Val_Best_Acc'].mean(), 4)
     agg['Std_Best_Val_Acc'] = round(fold_df['Val_Best_Acc'].std(), 4)
-    for col in [c for c in fold_df.columns if c.startswith('Test_')]:
-        clean = col.replace('Test_', '')
+    for col in [c for c in fold_df.columns if c.startswith(('Test_', 'Diag_'))]:
+        if not pd.api.types.is_numeric_dtype(fold_df[col]):
+            continue
+        clean = col.replace('Test_', '').replace('Diag_', '')
         agg[f'Mean_{clean}'] = round(fold_df[col].mean(), 4)
         agg[f'Std_{clean}'] = round(fold_df[col].std(), 4)
     agg['Mean_Inference_ms'] = round(fold_df['Inference_ms'].mean(), 2)
@@ -704,7 +850,7 @@ def aggregate_folds(fold_rows: List[Dict], display_name, paradigm_type, task, da
     skip = {'Fold', 'Best_Epoch', 'Convergence_Ep', 'Val_AUC', 'Val_Best_Acc', 'Fold_Time_s', 'Model',
             'Paradigm', 'Inference_ms', 'GPU_Mem_GB', 'Batch_Size'}
     for key, value in fold_rows[-1].items():
-        if key not in agg and key not in skip and not key.startswith('Test_'):
+        if key not in agg and key not in skip and not key.startswith(('Test_', 'Diag_')):
             agg[key] = value
     return agg
 
@@ -759,12 +905,14 @@ def run_model_pipeline(model_name, cfg, all_results, resume=True, teacher_keys=f
     set_seed(seed, deterministic=cfg.get('gpu', {}).get('deterministic', False))
     model_proto, display_name, paradigm_type = build_model(model_name, num_classes, model_cfg)
     total_params, trainable_params = count_parameters(model_proto)
+    gflops = (count_gflops(LogitsOnly(model_proto, model_name))
+              if (cfg.get('analysis') or {}).get('flops', True) else float('nan'))
     del model_proto
 
     print(f"\n{'═' * 70}")
     print(f"  MODEL: {display_name} | Paradigm: {paradigm_type.upper()}")
     print(f"  Dataset: {dataset} | Task: {task} ({num_classes} classes) | Device: {device}")
-    print(f"  Params: {total_params:,} total, {trainable_params:,} trainable")
+    print(f"  Params: {total_params:,} total, {trainable_params:,} trainable | GFLOPs/img: {gflops}")
     print(f"  {n_folds}-Fold CV | Max Epochs: {train_cfg['epochs']} | Batch: {model_cfg.get('batch_size', 32)}")
     print(f"{'═' * 70}", flush=True)
 
@@ -832,7 +980,7 @@ def run_model_pipeline(model_name, cfg, all_results, resume=True, teacher_keys=f
                         wandb_logger=wandb_logger, class_weights=class_weights,
                     )
                     use_amp = bool(model_cfg.get('use_amp', True)) and device.type == 'cuda'
-                    test_metrics, plots = evaluate_on_test(
+                    test_metrics, plots, test_labels, test_probs = evaluate_on_test(
                         model, model_name, model_cfg, fold_result['best_path'], test_loader, device,
                         num_classes, class_names, display_name, model_output_dir, fold_idx, use_amp,
                     )
@@ -852,13 +1000,19 @@ def run_model_pipeline(model_name, cfg, all_results, resume=True, teacher_keys=f
                     fold_bs = max(2, fold_bs // 2)
                     print(f"    ⚠ CUDA OOM — retrying fold {fold_idx + 1} with batch_size={fold_bs}", flush=True)
 
+            # Training peak memory, read BEFORE the post-hoc analyses (Grad-CAM runs in fp32).
+            gpu_mem = get_gpu_memory_peak(device)
             paradigm_extras = get_paradigm_extras(model, paradigm_type, test_loader, device, model_cfg)
+            analysis_extras, analysis_plots = run_test_analyses(
+                model, model_name, model_cfg, cfg, test_loader, device, num_classes, class_names,
+                display_name, model_output_dir, fold_idx, use_amp, test_labels, test_probs,
+            )
+            plots = plots + analysis_plots
             try:
-                avg_inf, _ = measure_inference_time(model, device, num_runs=30)
+                avg_inf, _ = measure_inference_time(LogitsOnly(model, model_name), device, num_runs=30)
             except Exception as exc:
                 print(f"    ⚠ inference timing failed: {exc}")
                 avg_inf = float('nan')
-            gpu_mem = get_gpu_memory_peak(device)
 
             fold_entry = {
                 'Model': display_name,
@@ -882,8 +1036,11 @@ def run_model_pipeline(model_name, cfg, all_results, resume=True, teacher_keys=f
                 'Inference_ms': round(float(avg_inf), 2),
                 'GPU_Mem_GB': round(float(gpu_mem), 2),
                 'Fold_Time_s': round(float(fold_result['fold_time_s']), 1),
+                'Diag_Epochs_Run': int(fold_result['epochs_run']),
+                'Diag_Sec_Per_Epoch': round(float(fold_result['fold_time_s']) / max(1, fold_result['epochs_run']), 1),
             }
             fold_entry.update({k: (v.item() if hasattr(v, 'item') else v) for k, v in paradigm_extras.items()})
+            fold_entry.update({k: (v.item() if hasattr(v, 'item') else v) for k, v in analysis_extras.items()})
             fold_rows.append(fold_entry)
             with open(fold_json, 'w', encoding='utf-8') as fh:
                 json.dump(fold_entry, fh, indent=2, default=float)
@@ -908,7 +1065,7 @@ def run_model_pipeline(model_name, cfg, all_results, resume=True, teacher_keys=f
         fold_df.to_csv(fold_csv, index=False)
 
         agg = aggregate_folds(fold_rows, display_name, paradigm_type, task, dataset,
-                              total_params, model_cfg, total_model_time)
+                              total_params, model_cfg, total_model_time, gflops)
         with open(summary_path, 'w', encoding='utf-8') as fh:
             json.dump(agg, fh, indent=2, default=float)
         comparison_path = update_comparison(results_root, agg)
@@ -1049,6 +1206,14 @@ def main():
                     'Mean_Specificity', 'Mean_FNR', 'Total_Params', 'Total_Time_s']
         print(f"\n{'═' * 70}\n  COMPARISON — {cfg['data']['dataset']} / {cfg['data']['task']}\n{'═' * 70}")
         print(comparison_df[[c for c in key_cols if c in comparison_df.columns]].to_string(index=False))
+    # Significance tests / CIs / efficiency + magnification tables for this dataset-task.
+    try:
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'scripts'))
+        from statistical_analysis import analyse
+        analyse(os.path.join(cfg['output']['output_dir'], f"{cfg['data']['dataset']}_{cfg['data']['task']}"),
+                (cfg.get('analysis') or {}).get('stats_references'))
+    except Exception as exc:
+        print(f"⚠ statistical analysis failed: {exc}")
     print(f"\nTotal pipeline time: {pipeline_time / 3600:.2f} h")
     if failed:
         print(f"✗ Failed models: {failed}")

@@ -220,9 +220,44 @@ class SelfAttention(nn.Module):
         return out
 
 
+FEATURE_MAP_CORES = ('quantum', 'mlp', 'identity')
+
+
+class ParamMatchedMLPCore(nn.Module):
+    """Classical stand-in for the variational circuit (reviewer control).
+
+    Same interface as VectorizedQuantumCircuit: (B, n) angles in [-pi, pi] ->
+    (B, n) values in [-1, 1] (like Pauli-Z expectations). The hidden width is
+    chosen so the trainable parameter count matches the circuit it replaces
+    as closely as possible, so any accuracy difference cannot be explained by
+    extra capacity.
+    """
+
+    def __init__(self, n: int, target_params: int):
+        super().__init__()
+        # params(h) = n*h + h + h*n + n = (2n+1)h + n
+        hidden = max(1, round((target_params - n) / (2 * n + 1)))
+        self.hidden = hidden
+        self.net = nn.Sequential(nn.Linear(n, hidden), nn.Tanh(), nn.Linear(hidden, n), nn.Tanh())
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
 class FeatureMapQuantumEmbedding(nn.Module):
     """
     Local GPU quantum embedding for CNN feature maps or ViT token maps.
+
+        pooled map -> compress (D->256->n) -> tanh*pi -> CORE -> LayerNorm(n)
+                   -> expand (n->256->D) -> LayerNorm(D)   (added residually by TBCA)
+
+    CORE is selected by `core`:
+        'quantum'  : n-qubit variational circuit (the proposed model)
+        'mlp'      : parameter-matched classical MLP with bounded output
+                     (control: "is it just another learnable non-linearity?")
+        'identity' : nothing -- a plain low-dimensional residual projection
+                     (control: "is it just the n-dim bottleneck?")
+    Everything except the core is identical across the three variants.
     """
 
     def __init__(
@@ -234,10 +269,15 @@ class FeatureMapQuantumEmbedding(nn.Module):
         rotation_config: str = 'ry_only',
         entanglement: str = 'cyclic',
         dropout: float = 0.3,
+        core: str = 'quantum',
     ):
         super().__init__()
 
         from ..quantum.vectorized_circuit import VectorizedQuantumCircuit
+
+        if core not in FEATURE_MAP_CORES:
+            raise ValueError(f"core must be one of {FEATURE_MAP_CORES}, got {core!r}")
+        self.core_type = core
 
         self.compress = nn.Sequential(
             nn.Linear(input_dim, 256),
@@ -245,12 +285,23 @@ class FeatureMapQuantumEmbedding(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(256, n_qubits),
         )
-        self.quantum = VectorizedQuantumCircuit(
-            n_qubits=n_qubits,
-            n_layers=n_layers,
-            rotation_config=rotation_config,
-            entanglement=entanglement,
-        )
+        # The module is always called `quantum` so hooks/analysis code can find
+        # the core regardless of its type (count_quantum_params only counts
+        # VQC angles, i.e. names containing 'quantum' AND 'params').
+        if core == 'quantum':
+            self.quantum = VectorizedQuantumCircuit(
+                n_qubits=n_qubits,
+                n_layers=n_layers,
+                rotation_config=rotation_config,
+                entanglement=entanglement,
+            )
+        elif core == 'mlp':
+            ref = VectorizedQuantumCircuit(n_qubits=n_qubits, n_layers=n_layers,
+                                           rotation_config=rotation_config, entanglement=entanglement)
+            self.quantum = ParamMatchedMLPCore(n_qubits, sum(p.numel() for p in ref.parameters()))
+            del ref
+        else:
+            self.quantum = nn.Identity()
         self.quantum_norm = nn.LayerNorm(n_qubits)
         self.expand = nn.Sequential(
             nn.Linear(n_qubits, 256),
@@ -272,7 +323,7 @@ class FeatureMapQuantumEmbedding(nn.Module):
         compressed = self.compress(pooled)
         compressed = torch.tanh(compressed) * math.pi
         quantum_out = self.quantum(compressed)
-        quantum_out = self.quantum_norm(quantum_out).to(pooled.dtype)
+        quantum_out = self.quantum_norm(quantum_out.to(self.quantum_norm.weight.dtype)).to(pooled.dtype)
         expanded = self.expand(quantum_out)
         return self.output_norm(expanded)
 
@@ -390,6 +441,7 @@ class TripleBranchCrossAttention(nn.Module):
         quantum_stem_patch_size: int = 16,
         quantum_bottleneck_branches: Optional[List[str]] = None,
         pretrained: bool = True,
+        feature_map_core: str = 'quantum',
     ):
         super().__init__()
 
@@ -485,6 +537,7 @@ class TripleBranchCrossAttention(nn.Module):
                 rotation_config=quantum_rotation_config,
                 entanglement=quantum_entanglement,
                 dropout=dropout,
+                core=feature_map_core,
             )
         else:
             from ..efficientnet import get_efficientnet_b3, get_efficientnet_b5
@@ -511,6 +564,7 @@ class TripleBranchCrossAttention(nn.Module):
                     rotation_config=quantum_rotation_config,
                     entanglement=quantum_entanglement,
                     dropout=dropout,
+                    core=feature_map_core,
                 )
 
         # ── Feature Projection (match dimensions) ───────────────────
@@ -795,6 +849,7 @@ def get_triple_branch_fusion(
     quantum_stem_patch_size: int = 16,
     quantum_bottleneck_branches: Optional[List[str]] = None,
     pretrained: bool = True,
+    feature_map_core: str = 'quantum',
 ) -> TripleBranchCrossAttention:
     """
     Factory for Triple-Branch Cross-Attention Fusion (TBCA-Fusion).
@@ -856,4 +911,5 @@ def get_triple_branch_fusion(
         quantum_stem_patch_size=quantum_stem_patch_size,
         quantum_bottleneck_branches=quantum_bottleneck_branches,
         pretrained=pretrained,
+        feature_map_core=feature_map_core,
     )

@@ -64,24 +64,34 @@ class BreakHisDataset(Dataset):
     image dataset in the registry. Images are converted to RGB, so grayscale
     ultrasound / mammography images work with ImageNet-pretrained backbones.
     """
-    def __init__(self, df_paths, df_labels, transform=None):
+    def __init__(self, df_paths, df_labels, transform=None, patient_ids=None):
         self.paths = pd.Series(df_paths).reset_index(drop=True)
         self.labels = pd.Series(df_labels).reset_index(drop=True).astype(int)
+        # Optional: used for patient-level test metrics (not needed for training).
+        self.patient_ids = (pd.Series(patient_ids).reset_index(drop=True).astype(str)
+                            if patient_ids is not None else None)
         self.transform = transform
 
     def __len__(self):
         return len(self.paths)
 
     def __getitem__(self, idx):
-        img_path = self.paths.iloc[idx]
-        label = self.labels.iloc[idx]
-
-        try:
-            image = Image.open(img_path).convert('RGB')
-        except Exception as e:
-            # A single unreadable file must not kill a multi-day unattended run.
-            print(f"WARNING: could not load {img_path}: {e} -- substituting another sample")
-            return self.__getitem__((idx + 1) % len(self))
+        # A single unreadable file must not kill a multi-day unattended run, but
+        # if MANY files are missing (wrong data_dir / stale index) fail loudly
+        # instead of recursing until RecursionError.
+        for attempt in range(min(20, len(self))):
+            j = (idx + attempt) % len(self)
+            img_path = self.paths.iloc[j]
+            try:
+                image = Image.open(img_path).convert('RGB')
+                label = self.labels.iloc[j]
+                break
+            except Exception as e:
+                print(f"WARNING: could not load {img_path}: {e} -- substituting another sample")
+        else:
+            raise RuntimeError(
+                f"20 consecutive images could not be read (last: {img_path}). The dataset index is "
+                f"stale or data_dir is wrong -- re-run scripts/prepare_datasets.py for this dataset.")
 
         if self.transform:
             image = self.transform(image)
@@ -395,7 +405,8 @@ def grouped_kfold_from_dataframe(df, n_folds=5, batch_size=32, num_workers=4, se
     print(f"Train+Val pool: {len(df_trainval)} images — splitting into {n_folds} folds\n")
 
     train_tf, val_tf = get_transforms()
-    test_ds = BreakHisDataset(df_test['path'], df_test['label'], transform=val_tf)
+    test_ds = BreakHisDataset(df_test['path'], df_test['label'], transform=val_tf,
+                              patient_ids=df_test['patient_id'])
     test_loader = make_loader(test_ds, batch_size, shuffle=False, num_workers=num_workers)
 
     overall_ratio = df_trainval['label'].value_counts(normalize=True).sort_index()
